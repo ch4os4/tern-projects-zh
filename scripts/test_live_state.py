@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Exercise live chat state across tabs and sessions, and the remembered sidebar width."""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+PRELUDE = r'''
+local assertions = 0
+local function check(value, message)
+    assert(value, message)
+    assertions += 1
+end
+-- Deterministic JSON for payload comparison; `decoded` maps each string back to its table.
+local decoded = {}
+local function encode(v)
+    if type(v) == "table" then
+        if #v > 0 or next(v) == nil then
+            local parts = {}
+            for _, x in v do table.insert(parts, encode(x)) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        local keys = {}
+        for k in v do table.insert(keys, k) end
+        table.sort(keys)
+        local parts = {}
+        for _, k in keys do table.insert(parts, string.format("%q:", k) .. encode(v[k])) end
+        return "{" .. table.concat(parts, ",") .. "}"
+    elseif type(v) == "string" then return string.format("%q", v) end
+    return tostring(v)
+end
+'''
+
+WINDOW = PRELUDE + r'''
+local KIND = "tern-projects-zh.panel"
+local hooks, timers, kv, sent, sent2, runs = {}, {}, {}, {}, {}, 0
+local link_handlers, toasts, toasts2, prompts, asks, outer_asks, interrupts = {}, {}, {}, {}, {}, {}, {}
+local pending_prompt, ask_error, interrupt_error = nil, nil, nil
+tern = {
+    runtime = {os = "linux"},
+    getenv = function() return nil end,
+    on = function(name, fn) hooks[name] = hooks[name] or {}; table.insert(hooks[name], fn) end,
+    fire = nil,
+    command = function() end,
+    timer = function(ms, fn) table.insert(timers, {ms = ms, fn = fn}); return {cancel = function() end} end,
+    route = {link = function(fn) table.insert(link_handlers, fn) end},
+    kv = {get = function(k) return kv[k] end, set = function(k, v) kv[k] = v end},
+    json = {encode = function(v) local s = encode(v); decoded[s] = v; return s end, decode = function(v) return v end},
+    log = {warn = function() end},
+}
+local function fire(name, ev, cx) for _, fn in hooks[name] or {} do fn(ev, cx) end end
+local panes = {
+    {pane = 100, block = KIND, tab = 1},
+    {pane = 1, tab = 1, focused = true},
+    {pane = 200, block = KIND, tab = 2},
+    {pane = 2, tab = 2},
+}
+local agents = {{pane = 1, state = "working"}, {pane = 2, state = "waiting_input"}}
+local listing = {
+    panes = {{pane = 1, omp_session_file = "/s/omp-aaa.jsonl"}},
+    sessions = {
+        {tabs = {{id = 1, blocks = {{id = 100, live = true, program = KIND}, {id = 1, live = true, program = "omp"}}}}},
+        {tabs = {{id = 2, blocks = {{id = 200, live = true, program = KIND}, {id = 2, live = true, program = "claude", args = {"--resume", "bbb"}}}}}},
+    },
+}
+local layouts = {}
+local created = {}
+local focused = 1
+local function record_ask(log, pane, text)
+    table.insert(log, {pane = pane, text = text})
+    if ask_error then error(ask_error) end
+end
+local cx
+cx = {
+    session = {
+        panes = function() return panes end,
+        tabs = function() return {{id = 1, position = 1, cwd = "/a"}, {id = 2, position = 2, cwd = "/b"}, {id = 3, position = 3, cwd = "/c"}} end,
+        focused = function() return focused end,
+        layout = function(_, tab) return layouts[tab] end,
+        event = function(_, pane, ev) table.insert(sent, {pane = pane, act = ev.act, value = ev.value}) end,
+        close = function() end,
+    },
+    agents = {
+        list = function() return agents end,
+        ask = function(_, pane, text) record_ask(outer_asks, pane, text) end,
+        interrupt = function(_, pane) table.insert(interrupts, pane); if interrupt_error then error(interrupt_error) end end,
+    },
+    toast = function(_, level, text, sub) table.insert(toasts, {level = level, text = text, sub = sub}) end,
+    prompt = function(_, opts)
+        table.insert(prompts, opts)
+        return {next = function(_, fn) pending_prompt = fn end}
+    end,
+    settings = {keybinds = function() return {} end},
+    new_block = function(_, kind, args, how, opts)
+        local id = 300 + #created
+        table.insert(created, {kind = kind, how = how, opts = opts})
+        table.insert(panes, {pane = id, block = KIND, tab = 3})
+        return id
+    end,
+}
+tern.process = {run = function(_, _, cb) runs += 1; cb({status = 0, stdout = listing}, cx) end}
+local modules = {
+    fmt = (function()
+__FMT__
+    end)(),
+    resume = {command = function(c) return c end},
+    ["workspace-agents"] = {start = function() end},
+    ["follow-cwd"] = {start = function() end},
+}
+local function require(path) return assert(modules[string.match(path, "([^/]+)$")], path) end
+;(function()
+__WINDOW__
+end)()
+
+local test_fmt = require("./lib/fmt")
+local function fresh_cx(panel_list, event_log)
+    return {
+        session = {
+            panes = function() return panel_list end,
+            event = function(_, pane, ev) table.insert(event_log, {pane = pane, act = ev.act, value = ev.value}) end,
+        },
+        toast = function(_, level, text, sub) table.insert(toasts2, {level = level, text = text, sub = sub}) end,
+        agents = {
+            ask = function(_, pane, text) record_ask(asks, pane, text) end,
+            interrupt = function(_, pane) table.insert(interrupts, pane) end,
+        },
+    }
+end
+local function open_link(url, pane)
+    assert(#link_handlers >= 1, "window registered a link route")
+    return link_handlers[1]({url = url, pane = pane}, cx)
+end
+
+local function poll()
+    for i, t in timers do
+        if t.ms == 2500 then table.remove(timers, i); t.fn(); return end
+    end
+    error("no poll timer")
+end
+local function take(act)
+    local out = {}
+    for _, e in sent do if e.act == act then out[e.pane] = decoded[e.value] end end
+    sent = {}
+    return out
+end
+local function entry(list, key) for _, e in list do if e.key == key then return e end end end
+
+poll()
+local got = take("live-state")
+check(got[100] and got[200], "every sidebar receives live state")
+check(entry(got[100], "/s/omp-aaa.jsonl").here == true and entry(got[100], "/s/omp-aaa.jsonl").state == "working", "a chat in the sidebar's own tab is marked here")
+check(entry(got[100], "claude --resume bbb").here == nil and entry(got[100], "claude --resume bbb").state == "waiting_input", "a chat in another session reaches the sidebar, not marked here")
+check(entry(got[200], "claude --resume bbb").here == true and entry(got[200], "/s/omp-aaa.jsonl").here == nil, "here follows each sidebar's tab")
+check(entry(got[100], KIND) == nil, "sidebar panes are not listed")
+poll()
+check(next(take("live-state")) == nil, "an unchanged listing sends nothing")
+agents[1].state = "idle"
+local before = runs
+fire("agent_state", {pane = 1, old = "working", new = "idle"}, cx)
+got = take("live-state")
+check(runs == before, "a state change does not wait for a poll")
+check(got[100] and entry(got[100], "/s/omp-aaa.jsonl").state == "idle" and got[200] and entry(got[200], "/s/omp-aaa.jsonl").state == "idle", "a state change reaches every sidebar at once")
+
+-- Unread: a turn that ends while its pane is not focused stays marked until that pane is focused.
+fire("agent_finished", {pane = 2, result = "done"}, cx)
+got = take("live-state")
+check(entry(got[100], "claude --resume bbb").unread == true and entry(got[200], "claude --resume bbb").unread == true, "a turn ending in an unfocused pane is unread in every sidebar")
+check(entry(got[100], "/s/omp-aaa.jsonl").unread == nil, "unread marks only the pane whose turn ended")
+fire("agent_finished", {pane = 1, result = "done"}, cx)
+check(next(take("live-state")) == nil, "a turn ending in the focused pane is not unread")
+fire("focus", {pane = 2, tab = 2}, cx)
+got = take("live-state")
+check(got[100] and entry(got[100], "claude --resume bbb").unread == nil, "focusing the pane clears unread at once")
+fire("agent_finished", {pane = 2, result = "failed"}, cx)
+fire("agent_finished", {pane = 2, result = "exited"}, cx)
+got = take("live-state")
+check(entry(got[100], "claude --resume bbb").unread == nil, "an agent that exits is no longer unread")
+
+-- Width: a share that moved since the last look is a drag and is stored; nothing else is.
+layouts[1] = {root = {split = "right", ratio = 0.16, {pane = 100}, {pane = 1}}}
+layouts[2] = {root = {split = "right", ratio = 0.16, {pane = 200}, {pane = 2}}}
+fire("focus", {pane = 1, tab = 1}, cx)
+check(kv["sidebar-share"] == nil, "a first look records the share without storing it")
+layouts[1].root.ratio = 0.25
+fire("focus", {pane = 2, tab = 2}, cx)
+check(kv["sidebar-share"] == 0.25, "a drag is stored even when focus moves to another tab")
+fire("focus", {pane = 1, tab = 1}, cx)
+fire("focus", {pane = 2, tab = 2}, cx)
+check(kv["sidebar-share"] == 0.25, "visiting a tab whose sidebar was never resized keeps the drag")
+layouts[2] = {root = {split = "down", ratio = 0.5, {split = "right", ratio = 0.4, {pane = 200}, {pane = 2}}, {pane = 5}}}
+fire("focus", {pane = 2, tab = 2}, cx)
+layouts[2].root[1].ratio = 0.3
+fire("focus", {pane = 2, tab = 2}, cx)
+check(kv["sidebar-share"] == 0.25, "a sidebar in a nested split is not remembered")
+layouts[1].root.ratio = 0.97
+fire("focus", {pane = 1, tab = 1}, cx)
+check(kv["sidebar-share"] == 0.25, "an out-of-range share is not stored")
+table.insert(panes, {pane = 3, tab = 3})
+layouts[3] = {root = {split = "right", ratio = 0.6, {pane = 300}, {pane = 3}}}
+fire("focus", {pane = 3, tab = 3}, cx)
+check(#created == 1 and created[1].opts.ratio == 0.25, "a new tab's sidebar opens at the remembered share")
+check(kv["sidebar-share"] == 0.25, "the focus that creates a sidebar does not store its share")
+
+-- Prompt routes: only a focused live panel of this window may ask the window to open a
+-- prompt, ask an agent or interrupt it.
+local r
+focused = 1
+table.clear(prompts)
+r = open_link("tern-projects-zh://prompt?kind=rename&key=" .. test_fmt.pct("omp:chat") .. "&value=", 100)
+check(r ~= nil and r.handled == true and #prompts == 0, "an unfocused panel cannot open a prompt")
+r = open_link("tern-projects-zh://ask?id=aaa", 100)
+check(r ~= nil and r.handled == true and #prompts == 0 and #asks == 0 and #outer_asks == 0, "an unfocused panel cannot ask")
+r = open_link("tern-projects-zh://interrupt?id=aaa", 100)
+check(r ~= nil and r.handled == true and #interrupts == 0 and #toasts == 0, "an unfocused panel cannot interrupt")
+r = open_link("tern-projects-zh://prompt?kind=rename&key=x&value=", 1)
+check(r ~= nil and r.handled == true and #prompts == 0, "a foreign pane cannot open a prompt")
+r = open_link("tern-projects-zh://ask?id=aaa", 1)
+check(r ~= nil and r.handled == true and #prompts == 0 and #asks == 0, "a foreign pane cannot ask")
+r = open_link("tern-projects-zh://interrupt?id=aaa", 1)
+check(r ~= nil and r.handled == true and #interrupts == 0 and #toasts == 0, "a foreign pane cannot interrupt")
+focused = 100
+panes[1].exited = 1
+r = open_link("tern-projects-zh://prompt?kind=rename&key=x&value=", 100)
+panes[1].exited = nil
+check(r ~= nil and r.handled == true and #prompts == 0, "an exited panel cannot open a prompt")
+r = open_link("tern-projects-zh://prompt?kind=other&key=x&value=", 100)
+check(r ~= nil and r.handled == true and #prompts == 0, "an unknown prompt kind opens no prompt")
+
+-- prompt?kind=rename: prefills the current title and returns the answer to the asking pane.
+table.clear(prompts); table.clear(sent2)
+local answer_cx = fresh_cx(panes, sent2)
+r = open_link("tern-projects-zh://prompt?kind=rename&key=" .. test_fmt.pct("omp:chat") .. "&value=" .. test_fmt.pct("旧标题"), 100)
+check(r ~= nil and r.handled == true, "the prompt route is handled")
+check(#prompts == 1 and prompts[1].placeholder == "会话标题，留空恢复原标题", "rename prompt has the rename placeholder")
+check(prompts[1].value == "旧标题", "rename prompt starts with the current title")
+check(prompts[1].icon == "pen" and prompts[1].action == "重命名", "rename prompt names its icon and action")
+pending_prompt("新标题", nil, answer_cx)
+check(#sent2 == 1 and sent2[1].pane == 100 and sent2[1].act == "prompt-answer", "the prompt answer returns to the asking panel")
+local answer_value = decoded[sent2[1].value]
+check(type(answer_value) == "table" and answer_value.kind == "rename" and answer_value.key == "omp:chat" and answer_value.text == "新标题", "the prompt answer carries kind, key and text")
+table.clear(sent2)
+pending_prompt(nil, nil, answer_cx)
+check(#sent2 == 0, "a dismissed prompt sends nothing")
+pending_prompt("", nil, answer_cx)
+check(#sent2 == 1 and decoded[sent2[1].value].text == "" and decoded[sent2[1].value].key == "omp:chat", "an empty answer comes back as empty text")
+table.clear(sent2)
+pending_prompt("x", nil, nil)
+check(#sent2 == 0, "an answer without a callback window does nothing")
+local closed_cx = fresh_cx({{pane = 200, block = KIND, tab = 2}}, sent2)
+pending_prompt("x", nil, closed_cx)
+check(#sent2 == 0, "an answer after the asking panel closed sends nothing")
+
+-- prompt?kind=model: placeholder and controls for Task 6's project model prompt.
+table.clear(prompts)
+open_link("tern-projects-zh://prompt?kind=model&key=" .. test_fmt.pct("draft-1") .. "&value=", 100)
+check(#prompts == 1 and prompts[1].placeholder == "模型名，留空使用工具默认", "model prompt has the model placeholder")
+check(prompts[1].icon == "sliders" and prompts[1].action == "确定", "model prompt names its icon and action")
+
+-- ask: one prompt, then agents:ask on the live pane found again when the answer arrives.
+table.clear(prompts); table.clear(asks); table.clear(outer_asks); table.clear(toasts); table.clear(toasts2)
+local ask_cx = fresh_cx(panes, sent2)
+r = open_link("tern-projects-zh://ask?id=" .. test_fmt.pct("aaa"), 100)
+check(r ~= nil and r.handled == true and #prompts == 1, "ask opens one prompt")
+check(prompts[1].placeholder == "发给这个会话" and prompts[1].icon == "message" and prompts[1].action == "发送", "ask prompt names its placeholder, icon and action")
+check(#asks == 0 and #outer_asks == 0, "asking waits for the answer")
+pending_prompt("继续", nil, ask_cx)
+check(#asks == 1 and asks[1].pane == 1 and asks[1].text == "继续", "an answer is asked of the live pane once with the text")
+check(#outer_asks == 0, "the answer uses the callback's own window, not the stale one")
+check(#toasts2 == 1 and toasts2[1].level == "success" and toasts2[1].text == "已发送", "a sent ask toasts 已发送")
+table.clear(asks); table.clear(toasts2)
+open_link("tern-projects-zh://ask?id=aaa", 100)
+pending_prompt("", nil, ask_cx)
+pending_prompt("   ", nil, ask_cx)
+pending_prompt(nil, nil, ask_cx)
+check(#asks == 0 and #toasts2 == 0, "blank or dismissed ask text sends nothing")
+table.clear(asks); table.clear(toasts2)
+ask_error = "omp needs updating"
+open_link("tern-projects-zh://ask?id=aaa", 100)
+pending_prompt("再试", nil, ask_cx)
+ask_error = nil
+check(#asks == 1 and #toasts2 == 1 and toasts2[1].level == "error" and toasts2[1].text == "未能发送" and string.find(tostring(toasts2[1].sub), "omp needs updating", 1, true) ~= nil, "an ask failure toasts 未能发送 with the reason")
+table.clear(prompts); table.clear(asks); table.clear(toasts2)
+r = open_link("tern-projects-zh://ask?id=aaa", 100)
+check(#prompts == 1, "ask opens for a live pane")
+listing.sessions[1].tabs[1].blocks[2].live = false
+poll()
+pending_prompt("还发吗", nil, ask_cx)
+listing.sessions[1].tabs[1].blocks[2].live = true
+poll()
+check(#asks == 0 and #toasts2 == 1 and toasts2[1].level == "error" and toasts2[1].text == "这个会话没有在运行", "an ask whose live pane vanished before the answer toasts and sends nothing")
+table.clear(prompts); table.clear(toasts); table.clear(asks)
+r = open_link("tern-projects-zh://ask?id=zzz", 100)
+check(r ~= nil and r.handled == true and #prompts == 0 and #asks == 0 and #toasts == 1 and toasts[1].text == "这个会话没有在运行", "an unknown chat id opens no prompt and toasts")
+
+-- interrupt: reaches the live pane once; failures and unknown ids toast.
+table.clear(interrupts); table.clear(toasts)
+r = open_link("tern-projects-zh://interrupt?id=" .. test_fmt.pct("aaa"), 100)
+check(r ~= nil and r.handled == true and #interrupts == 1 and interrupts[1] == 1, "interrupt reaches the live pane once")
+check(#toasts == 1 and toasts[1].level == "success" and toasts[1].text == "已中断", "a successful interrupt toasts 已中断")
+table.clear(interrupts); table.clear(toasts)
+interrupt_error = "pane has no agent"
+open_link("tern-projects-zh://interrupt?id=aaa", 100)
+interrupt_error = nil
+check(#toasts == 1 and toasts[1].level == "error" and toasts[1].text == "未能中断" and string.find(tostring(toasts[1].sub), "pane has no agent", 1, true) ~= nil, "an interrupt failure toasts 未能中断 with the reason")
+table.clear(interrupts); table.clear(toasts)
+open_link("tern-projects-zh://interrupt?id=zzz", 100)
+check(#interrupts == 0 and #toasts == 1 and toasts[1].text == "这个会话没有在运行", "interrupting an unknown chat toasts instead of calling the agent")
+print("Live state (window): " .. tostring(assertions) .. " assertions passed (no terminal or window)")
+'''
+
+PANEL = PRELUDE + r'''
+local function node(kind, props, children)
+    return {kind = kind, props = props or {}, children = children or {}}
+end
+local kv = {["tpzh-expanded-folders"] = {["project:1"] = true}}
+tern = {
+    ui = {node = node, el = node, col = function(children) return node("col", nil, children) end, span = function(text, class) return node("span", {text = text, class = class}) end},
+    json = {array = function(value) return value end, null = false, decode = function(value) return value end},
+    fs = {exists = function() return true end, write = function() end},
+    pane = {list = function() return {{pane = 1}} end},
+    plugin = {data = "/tmp/live-test/plugin"},
+    runtime = {os = "linux"},
+    getenv = function() return nil end,
+    now = function() return 1 end,
+    timer = function(_, _) return {cancel = function() end} end,
+    kv = {get = function(key) return kv[key] end, set = function(key, value) kv[key] = value end},
+}
+local chats = {
+    {uid = "omp:m1", id = "m1", agent = "omp", title = "Waits", cwd = "/tmp/proj", updated_ms = 100},
+    {uid = "omp:m2", id = "m2", agent = "omp", title = "Works here", cwd = "/tmp/proj", updated_ms = 90},
+    {uid = "omp:m3", id = "m3", agent = "omp", title = "Idle elsewhere", cwd = "/tmp/proj", updated_ms = 80},
+    {uid = "omp:m4", id = "m4", agent = "omp", title = "Not running", cwd = "/tmp/proj", updated_ms = 70},
+}
+local pending = {}
+local modules = {picker = {}}
+modules.cli = {
+    status = function() return nil end,
+    run = function(_, _, cb) if cb then cb({}) end end,
+    request = function(payload, cb) table.insert(pending, {payload = payload, cb = cb}) end,
+}
+local function require(path) return assert(modules[string.match(path, "([^/]+)$")], path) end
+__MODULES__
+local panel = modules.panel
+local function flush()
+    while #pending > 0 do
+        local job = table.remove(pending, 1)
+        if job.payload.op == "snapshot" and job.payload.view == "mine" then
+            local copy = {}
+            for _, c in chats do table.insert(copy, table.clone(c)) end
+            job.cb({projects = {{id = 1, name = "P", folders = {"/tmp/proj"}, sessions = copy, count = #copy}}, settings = {}, pinned = {}, recent = {}}, nil)
+        elseif job.payload.op == "snapshot" then
+            job.cb({projects = {}, settings = {}, pinned = {}, recent = {}}, nil)
+        else
+            job.cb({}, nil)
+        end
+    end
+end
+local cx = {pane = 1, render = function() end, frame = function() end, toast = function() end, open = function() end, copy = function() end}
+local function walk(n, out)
+    if type(n) ~= "table" then return end
+    table.insert(out, n)
+    for _, ch in n.children or {} do walk(ch, out) end
+end
+local function nodes(s)
+    local out = {}
+    walk(panel.view(s, cx).main, out)
+    return out
+end
+local function item(s, key) for _, n in nodes(s) do if n.kind == "item" and n.props.key == key then return n.props end end end
+local function says(value, text)
+    if type(value) ~= "table" then return false end
+    for _, sp in value do if sp.props and sp.props.text == text then return true end end
+    return false
+end
+local function stat(s, label) for _, n in nodes(s) do if n.props.class == "tp-stat-l" and n.props.text == label then return true end end return false end
+
+local s = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+flush()
+check(item(s, "project:1:omp:m1") ~= nil, "the project's chats render")
+-- A plugin reload runs init without a resize event; the width must come from cx.
+local wide_cx = table.clone(cx)
+wide_cx.cols = 51
+local function nav_labels(p) for _, n in nodes(p) do if n.props.class == "tp-seg-t" and n.props.text == "搜索" then return true end end return false end
+check(nav_labels(panel.init(wide_cx, {"projects", "/tmp/proj"}, nil)) and not nav_labels(s), "a reloaded 51-column panel gets the wide layout")
+flush()
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "waiting_input", unread = true},
+    {key = "/home/.omp/m2.jsonl", state = "working", here = true},
+    {key = "/home/.omp/m3.jsonl", state = "idle", unread = true},
+    {key = "pwsh.exe", here = true},
+}}, cx)
+local waits = item(s, "project:1:omp:m1")
+check(waits.role == "tern-projects.in-chat-away-waiting", "a chat waiting in another tab gets the away LED, nested in its project")
+check(says(waits.value, "等待输入 ") and not says(waits.value, "未读 "), "a waiting chat says so in words, and waiting outranks unread")
+check(string.find(waits.title, "正在其他标签页运行（等待输入）", 1, true) ~= nil, "the tooltip names where and what state")
+local works = item(s, "project:1:omp:m2")
+check(works.role == "tern-projects.in-chat-live-working", "a chat working in this tab keeps the tinted live role")
+check(not says(works.value, "等待输入 "), "a working chat shows no waiting text")
+local idle = item(s, "project:1:omp:m3")
+check(idle.role == "tern-projects.in-chat-away", "an idle chat elsewhere gets the plain away role")
+check(says(idle.value, "未读 ") and string.find(idle.title, "未读", 1, true) ~= nil, "an unread turn is named in words and in the tooltip")
+check(not says(works.value, "未读 "), "a chat without an unread turn shows no unread text")
+check(item(s, "project:1:omp:m4").role == "tern-projects.in-chat", "a chat with no pane stays plain")
+check(s.stat_shown[3] == "3" and s.stat_shown[4] == "1", "running counts agents in every session; a shell pane is not an agent")
+check(stat(s, "等待输入"), "the waiting readout appears while an agent waits")
+-- Chats that need you in another tab lead the list: waiting first, then unread; this tab's chats are on screen.
+local attn = s.rows["h:attention"]
+check(attn ~= nil and attn.ref.label == "需要你" and attn.ref.value == "2 会话", "the 需要你 section leads and counts its chats")
+local i_wait, i_unread, i_projects = table.find(s.order, "attn:omp:m1"), table.find(s.order, "attn:omp:m3"), table.find(s.order, "h:projects")
+check(i_wait ~= nil and i_unread ~= nil and i_wait < i_unread and i_unread < i_projects, "a waiting chat comes before an unread one, both above the projects")
+check(s.rows["attn:omp:m2"] == nil and s.rows["attn:omp:m4"] == nil, "a chat in this tab, or with no pane, is not listed")
+check(item(s, "attn:omp:m1").role == "tern-projects.chat-away-waiting", "a listed chat keeps its LED and its words")
+local rows_before = s.rows
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "waiting_input", unread = true},
+    {key = "/home/.omp/m2.jsonl", state = "idle", here = true},
+    {key = "/home/.omp/m3.jsonl", state = "idle", unread = true},
+    {key = "pwsh.exe", here = true},
+}}, cx)
+check(s.rows == rows_before, "a state change that leaves 需要你 as it is keeps the rows (no page jump)")
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "working"},
+    {key = "/home/.omp/m1.jsonl", state = "idle", here = true},
+}}, cx)
+check(item(s, "project:1:omp:m1").role == "tern-projects.in-chat-live", "a pane in this tab wins over the same chat elsewhere")
+check(s.rows["h:attention"] == nil and s.rows["attn:omp:m1"] == nil, "the section leaves once nothing elsewhere needs you")
+check(not stat(s, "等待输入") and s.stat_shown[4] == "0", "the waiting readout leaves once no agent waits")
+-- A folded group names its most urgent chat state; expanded, the rows do.
+local function folded(s) panel.event(s, {ev = "action", act = "activate", value = "project%3A1"}, cx) end
+check(item(s, "project:1").value == "4", "an expanded group shows its chat count and leaves states to its rows")
+check(string.find(item(s, "project:1").title, "4 个会话", 1, true) ~= nil, "the group tooltip names the count")
+folded(s)
+check(item(s, "project:1:omp:m1") == nil, "activating the group folds it")
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "working"},
+    {key = "/home/.omp/m2.jsonl", state = "working"},
+    {key = "/home/.omp/m3.jsonl", state = "waiting_input"},
+    {key = "/home/.omp/m4.jsonl", state = "idle", unread = true},
+}}, cx)
+local group = item(s, "project:1")
+check(says(group.value, "等待输入") and not says(group.value, "工作中 2"), "waiting outranks working on a folded group")
+check(string.find(group.title, "等待输入：1 个会话", 1, true) ~= nil, "the tooltip counts the chats in that state")
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "working"},
+    {key = "/home/.omp/m2.jsonl", state = "working"},
+    {key = "/home/.omp/m4.jsonl", state = "idle", unread = true},
+}}, cx)
+check(says(item(s, "project:1").value, "工作中 2"), "working outranks unread and carries its count")
+panel.event(s, {ev = "action", act = "live-state", value = {{key = "/home/.omp/m4.jsonl", state = "idle", unread = true}}}, cx)
+check(says(item(s, "project:1").value, "未读"), "an unread turn shows when nothing runs")
+panel.event(s, {ev = "action", act = "live-state", value = {{key = "/home/.omp/m4.jsonl", state = "idle"}}}, cx)
+check(item(s, "project:1").value == "4", "an idle, read group shows only its chat count")
+-- 全部收起 shows while a project is open and folds every project.
+local function button(s, key) for _, n in nodes(s) do if n.kind == "button" and n.props.key == key then return n end end end
+check(button(s, "collapse-all") == nil, "全部收起 hides while every project is folded")
+folded(s)
+check(button(s, "collapse-all") ~= nil, "全部收起 shows while a project is open")
+panel.event(s, {ev = "action", act = "collapse-all"}, cx)
+check(item(s, "project:1:omp:m1") == nil and kv["tpzh-expanded-folders"]["project:1"] == nil, "全部收起 folds every project and remembers it")
+check(button(s, "collapse-all") == nil, "全部收起 leaves once nothing is open")
+-- A new session selects the repository it runs in until its chat is indexed, then the chat.
+local function open_at(cwd) local n = panel.init(cx, {"projects", cwd}, nil); flush(); return n end
+local function follow(n, act, value) panel.event(n, {ev = "action", act = act, value = value}, cx) end
+check(open_at("/tmp/other").sel == nil, "a folder with no group selects nothing")
+local late = open_at("")
+check(late.sel == nil, "a sidebar without a folder waits for one")
+follow(late, "follow-cwd", "/tmp/proj"); flush()
+check(late.sel == "project:1", "the folder reported after the list loaded selects its group")
+local fresh = open_at("/tmp/proj")
+check(fresh.sel == "project:1", "a new sidebar selects the group of its folder")
+fresh.sel = nil
+follow(fresh, "refresh"); flush()
+check(fresh.sel == nil, "a reload does not select it again")
+follow(fresh, "follow-chat", "/home/.omp/m1.jsonl")
+check(fresh.sel == "project:1:omp:m1", "a listed chat wins over its group")
+follow(fresh, "follow-chat", "/home/.omp/m5.jsonl")
+check(fresh.sel == "project:1", "a chat that is not indexed yet selects the group")
+follow(fresh, "preview", "project%3A1%3Aomp%3Am3"); flush()
+local function kept() return fresh.sel == "project:1:omp:m3" and fresh.preview ~= nil and fresh.preview.want == "omp:m3" end
+check(kept(), "a chat picked by hand opens its preview")
+follow(fresh, "follow-chat", "pwsh.exe")
+check(kept(), "focusing a plain shell keeps the picked chat and its preview")
+follow(fresh, "follow-chat", "/home/.omp/m5.jsonl")
+check(kept(), "focusing the same unlisted chat again keeps them too")
+table.insert(chats, 1, {uid = "omp:m5", id = "m5", agent = "omp", title = "New", cwd = "/tmp/proj", updated_ms = 110})
+follow(fresh, "refresh"); flush()
+check(fresh.sel == "project:1:omp:m5", "the new chat is selected once it is indexed")
+-- Motion: Tern tracks rows by `motionKey`, so keys must be unique in the list and survive a reload.
+local function motion_keys(s)
+    local out, seen = {}, {}
+    for _, n in nodes(s) do
+        if n.kind == "list" and n.props.key == "rows" then
+            for _, row in n.children do
+                local key = row.props.motionKey
+                check(type(key) == "string" and not seen[key], "a list row has its own motion key")
+                seen[key] = true; table.insert(out, key)
+            end
+        end
+    end
+    return table.concat(out, " ")
+end
+local function dock(s, class)
+    local out = {}
+    walk(panel.view(s, cx).dock, out)
+    for _, n in out do if string.find(n.props.class or "", class, 1, true) then return n end end
+end
+local calm = open_at("/tmp/proj")
+local before = motion_keys(calm)
+check(#before > 0 and dock(calm, "tp-dock-in").props.key == "on:project:1", "the dock's content is keyed by the selection")
+follow(calm, "refresh"); flush()
+check(motion_keys(calm) == before, "a reload with the same rows moves nothing")
+check(dock(calm, "tp-dock-in").props.key == "on:project:1", "a reload does not replay the dock's entrance")
+calm.sel = "project:1:omp:m3"
+check(dock(calm, "tp-dock-in").props.key == "on:project:1:omp:m3", "another selection plays the dock's entrance again")
+-- Figure repaints: run every short timer the panel arms; with nothing moving, none is armed again.
+local short = {}
+tern.timer = function(ms, fn)
+    if ms <= 1000 then table.insert(short, fn) end
+    return {cancel = function() end}
+end
+local function settle(s)
+    local runs = 0
+    while #short > 0 and runs < 10 do runs += 1; table.remove(short)(); flush(); panel.view(s, cx) end
+    return #short == 0
+end
+calm = open_at("/tmp/proj")
+check(dock(calm, "tp-fig heat") ~= nil, "the selected project shows its activity figure")
+check(settle(calm), "an activity figure at rest arms no repaint timer")
+modules.cli.run = function(_, _, cb) if cb then cb({total = 41, sessions = {}}) end end
+follow(calm, "refresh"); flush()
+local counted = false
+for _, n in nodes(calm) do if n.props.class == "tp-stat-n" and n.props.text == "41" then counted = true end end
+check(counted and settle(calm), "a changed count is shown at once and arms no repaint timer")
+local armed = nil
+tern.timer = function(_, fn) armed = fn; return {cancel = function() end} end
+chats[1].resume = {kind = "tab", command = "omp --resume m5"}
+chats[2].resume = {kind = "tab", command = "omp --resume m1"}
+follow(calm, "refresh"); flush()
+calm.sel = "project:1:omp:m5"
+armed = nil
+follow(calm, "copy-chat-id")
+follow(calm, "copy-resume-command", "project%3A1%3Aomp%3Am1")
+check(armed == nil and dock(calm, "sm done") == nil, "only the shown chat's own copy button confirms")
+follow(calm, "copy-resume-command")
+check(dock(calm, "sm done") ~= nil, "the copy button confirms in place")
+armed()
+check(dock(calm, "sm done") == nil, "and returns to its icon")
+local function index_figure(s) for _, n in nodes(s) do if n.props.class == "tp-fig index" then return true end end return false end
+calm.indexing = true; calm.index_t0 = os.clock()
+check(not index_figure(calm), "a short index run shows no figure")
+calm.index_t0 = os.clock() - 1
+check(index_figure(calm), "a longer index run shows its figure")
+calm.indexing = false
+check(not index_figure(calm), "the figure leaves with the index run")
+tern.runtime.os = "windows"
+check(open_at("\\TMP\\Proj").sel == "project:1", "Windows folders match across slashes and case")
+print("Live state (panel): " .. tostring(assertions) .. " assertions passed (no model or network)")
+'''
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", default="luau")
+    args = parser.parse_args()
+    runtime = shutil.which(args.runtime) or (args.runtime if Path(args.runtime).exists() else None)
+    if runtime is None:
+        parser.error(f"Luau runtime not found: {args.runtime}")
+    root = Path(__file__).resolve().parent.parent
+
+    def read(rel: str) -> str:
+        return (root / rel).read_text(encoding="utf-8")
+
+    window = WINDOW.replace("__FMT__", read("lib/fmt.luau")).replace("__WINDOW__", read("window.luau"))
+    names = ("textfield", "fmt", "input", "ui", "project-editor", "picker", "ascii", "resume", "workspaces", "panel")
+    modules = []
+    for name in names:
+        source = read("blocks/panel.luau" if name == "panel" else f"lib/{name}.luau")
+        modules.append(f'modules["{name}"] = (function()\n{source}\nend)()')
+    panel = PANEL.replace("__MODULES__", "\n".join(modules))
+    with tempfile.TemporaryDirectory(prefix="live-state-") as directory:
+        for name, text in (("window.luau", window), ("panel.luau", panel)):
+            file = Path(directory) / name
+            file.write_text(text, encoding="utf-8")
+            code = subprocess.run([runtime, str(file)], check=False).returncode
+            if code != 0:
+                return code
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

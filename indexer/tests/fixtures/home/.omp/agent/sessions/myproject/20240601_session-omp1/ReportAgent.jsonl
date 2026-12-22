@@ -1,0 +1,4 @@
+{"type":"title","v":1,"title":"","updatedAt":"2024-06-01T10:00:00.000Z"}
+{"type":"session","version":3,"id":"subagent-omp1","timestamp":"2024-06-01T10:00:00.000Z","cwd":"/home/user/repos/myproject","parentSession":"/home/user/.omp/agent/sessions/myproject/20240601_session-omp1.jsonl"}
+{"type":"message","timestamp":"2024-06-01T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Complete assignment thoroughly: report the number 42."}]}}
+{"type":"message","timestamp":"2024-06-01T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"42"}]}}

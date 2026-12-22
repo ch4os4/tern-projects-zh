@@ -1,0 +1,531 @@
+/* tern-projects panel, in Tern's own look on the Claude-Desktop layout (ADR 0003, 修订).
+   The block opens with font "sans" (blocks/panel.luau), so text is the UI face; mono is set only on
+   paths, branches, commands and the ASCII figures. Colours, lines and radii are Tern's theme tokens:
+   the panel follows the user's theme, light, dark and increased contrast, with no palette of its own.
+   Colour means something: the accent marks the dock's one primary action, keyboard focus and a working
+   chat; the warning hue marks a chat waiting for input (also said in words). Radii: --r-chip for rows
+   and controls, --r-ctl for fields and cards.
+   Tern renders this with its own engine (stencil), not a browser: @keyframes stay top-level.
+   Plain px scale with the terminal font (regions are zoomed by font / 13). */
+[data-surface="plugin.tern-projects-zh.panel"] {
+	--tp-row: 26px;
+	/* One curve: quick off the mark, long settle. Presses spring back. */
+	--tp-ease: cubic-bezier(0.22, 1, 0.36, 1);
+	--tp-press: spring(220ms, 0.2);
+	/* The surface selector also matches the overlay layer that hosts menus and pickers; a
+	   background here is an opaque sheet over the whole pane. */
+
+	/* Layout: controls keep their size; only the list scrolls. */
+	&.sf-main {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		min-height: 0;
+		overflow: hidden;
+		padding: 10px 8px 0;
+	}
+	&.sf-main > * { flex-shrink: 0; }
+	&.sf-main > [data-role="tern-projects.rows"] {
+		flex: 1 1 0;
+		min-height: 0;
+		overflow: hidden;
+		margin: 0 -6px 0 -2px;
+	}
+	/* The preview drawer covers the lower 60 %; the list scrolls in what stays visible above it. */
+	&.sf-main > .tp-preview-space { flex: 0 0 60%; }
+	&.sf-main > [data-role="tern-projects.rows"] > .sf-list-scroll {
+		height: 100%;
+		max-height: none !important;
+		padding: 0 6px 16px 2px;
+		/* Rows scrolling under the dock fade out instead of being cut mid-line. */
+		mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+	}
+	&.sf-main > [data-role="tern-projects.rows"] .sf-list-empty { padding: 16px 8px; color: var(--t3); }
+	&.sf-dock { padding: 2px 8px 8px; }
+
+	.tp-grow { flex: 1 1 auto; min-width: 0; }
+	.tp-ws-menu { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
+	.tp-ws-menu .tp-btn { justify-content: flex-start; }
+	.tp-ws-form { max-height: 58vh; overflow-y: auto; padding-right: 14px; }
+	.tp-ws-source { display: flex; flex-direction: column; gap: 6px; padding: 14px 8px 3px; }
+	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
+		column-gap: 8px;
+		row-gap: 3px;
+		min-height: 46px;
+		padding-top: 5px;
+		padding-bottom: 5px;
+	}
+	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] .sf-item-ic { grid-column: 1; grid-row: 1; }
+	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] .sf-item-label { grid-column: 2; grid-row: 1; }
+	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] .sf-item-detail { grid-column: 2; grid-row: 2; font-size: 11px; white-space: normal; }
+	[data-role="tern-projects.workspace-path"] { font: 12px var(--mono); overflow-wrap: anywhere; }
+	.tp-row { display: flex; align-items: center; gap: 6px; }
+
+	/* Text fields: one sunken box for search, names and paths; the accent only while focused. */
+	.sf-input {
+		height: 32px;
+		padding: 0 10px;
+		border-radius: var(--r-ctl);
+		background: var(--bg-1);
+		box-shadow: inset 0 0 0 1px var(--l2);
+		font: 13px var(--sans);
+	}
+	.sf-input.focused { box-shadow: inset 0 0 0 1px var(--accent); }
+	.sf-input:not(.focused) .sf-ed-caret { visibility: hidden; }
+	.sf-input .sf-ed-ph { color: var(--t3); margin-left: 1px; }
+	.sf-input .sf-ed-prompt { color: var(--t3); margin-right: 6px; }
+
+	/* Buttons: a flat fill, one step stronger on hover and press; only the primary takes the accent. */
+	.tp-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		flex: 0 0 auto;
+		min-width: 0;
+		height: 26px;
+		padding: 0 10px;
+		border-radius: var(--r-chip);
+		font: 500 12px var(--sans);
+		color: var(--t1);
+		background: var(--fill-2);
+		cursor: pointer;
+		white-space: nowrap;
+		transition: background 120ms var(--ease), color 120ms var(--ease), opacity 120ms var(--ease), scale 220ms var(--tp-press);
+	}
+	.tp-btn .sf-icon { flex: none; color: var(--t2); }
+	.tp-btn [data-role="tern-projects.trail"] { color: var(--t3); margin-right: -3px; }
+	.tp-btn .tp-btn-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+	.tp-btn:hover { background: var(--fill-3); }
+	.tp-btn:active { background: var(--fill-4); scale: 0.97; transition: background 60ms var(--ease), scale 90ms var(--tp-ease); }
+	.tp-btn.icon:active { scale: 0.9; }
+	.tp-btn.primary { color: #fff; background: var(--accent-fill); }
+	.tp-btn.primary .sf-icon { color: #fff; }
+	.tp-btn.primary:hover { background: var(--accent-fill-hover); }
+	.tp-btn.primary:active { background: var(--accent-fill-press); }
+	.tp-btn.danger { color: var(--bad-ink); background: var(--bad-tint); }
+	.tp-btn.danger .sf-icon { color: var(--bad-ink); }
+	.tp-btn.danger:hover { background: var(--bad-tint-strong); }
+	.tp-btn.ghost { background: transparent; color: var(--t2); }
+	.tp-btn.ghost:hover { background: var(--fill-2); color: var(--t1); }
+	.tp-btn.ghost:hover .sf-icon { color: var(--t1); }
+	.tp-btn.ghost:active { background: var(--fill-3); }
+	.tp-btn.on { color: var(--accent-ink); background: var(--accent-tint); }
+	.tp-btn.on .sf-icon { color: var(--accent-ink); }
+	.tp-btn.icon { width: 26px; padding: 0; }
+	.tp-btn.sm { height: 24px; padding: 0 9px; }
+	.tp-btn.sm.icon { width: 24px; padding: 0; }
+	.tp-btn.xs { height: 22px; padding: 0 7px; font-size: 11.5px; gap: 4px; }
+	.tp-btn.xs.icon { width: 22px; padding: 0; }
+	.tp-btn.off { opacity: 0.4; cursor: default; pointer-events: none; }
+	.tp-btn.flip .sf-icon { transform: scaleX(-1); }
+	.tp-btn.done .sf-icon { color: var(--ok); animation: tp-pop 260ms var(--tp-press) both; }
+	/* One focus ring everywhere. */
+	.kfocus { box-shadow: 0 0 0 2px var(--accent) !important; }
+
+	/* Segmented control: one filled track, the active cell on Tern's selected plate. */
+	.tp-seg {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		min-width: 0;
+		padding: 2px;
+		border-radius: var(--r-ctl);
+		background: var(--fill-1);
+		position: relative;
+		z-index: 0;
+	}
+	.tp-seg-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		flex: 0 1 auto;
+		min-width: 0;
+		height: 24px;
+		padding: 0 10px;
+		border-radius: var(--r-chip);
+		font: 500 12px var(--sans);
+		color: var(--t2);
+		background: transparent;
+		box-shadow: none;
+		cursor: pointer;
+		white-space: nowrap;
+		transition: color 180ms var(--tp-ease), scale 220ms var(--tp-press);
+	}
+	.tp-seg-btn:active { scale: 0.96; }
+	.tp-seg-plate { position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: var(--sel-bg); box-shadow: var(--sel-shadow); }
+	.tp-seg-btn .tp-seg-t { min-width: 0; overflow: hidden; text-overflow: clip; }
+	.tp-seg-btn .sf-icon { color: var(--t3); flex: none; }
+	.tp-seg-btn:hover { color: var(--t1); }
+	.tp-seg-btn:hover .sf-icon { color: var(--t2); }
+	.tp-seg-btn.on { color: var(--t1); }
+	.tp-seg-btn.on .sf-icon { color: var(--t1); }
+	.tp-seg-btn.kfocus { box-shadow: inset 0 0 0 2px var(--accent) !important; }
+	.tp-seg.sm .tp-seg-btn { height: 20px; padding: 0 8px; font-size: 11.5px; }
+	.tp-seg.fill { flex: 1 1 auto; max-width: 380px; }
+	.tp-seg.fill .tp-seg-btn { flex: 1 1 0; }
+
+	/* Header, toolbars, search ----------------------------------------------------- */
+	.tp-top { display: flex; align-items: center; gap: 4px; }
+	.tp-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
+	/* The new-chat row starts where the project rows' chevrons do; the page's accent stays with the dock's primary. */
+	.tp-newchat { flex: 1 1 auto; justify-content: flex-start; gap: 8px; height: 30px; padding: 0 8px; font-size: 13px; }
+	.tp-sec-a { display: flex; align-items: center; gap: 1px; flex: none; }
+	.tp-sec-a .tp-btn.icon { color: var(--t3); }
+	.tp-sec-a .tp-btn.icon:hover { color: var(--t1); }
+	.tp-spin { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; color: var(--t3); }
+	.tp-pager { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 4px 0 8px; box-shadow: 0 -1px 0 var(--l1); }
+	.tp-pager-t { font-size: 12px; color: var(--t3); font-variant-numeric: tabular-nums; }
+
+	/* List rows -------------------------------------------------------------------- */
+	[data-role="tern-projects.rows"] {
+		.sf-item {
+			min-height: var(--tp-row);
+			padding: 0 8px;
+			gap: 8px;
+			border-radius: var(--r-chip);
+			font-size: 13px;
+		}
+		.sf-item.sel { background: var(--fill-3); }
+		.sf-item-label { color: var(--t1); }
+		.sf-item[data-tone] .sf-item-label { color: var(--t1); }
+		.sf-item-detail { font-size: 12px; color: var(--t3); }
+		.sf-item-value { font-size: 12px; color: var(--t3); font-variant-numeric: tabular-nums; }
+		.sf-item.sel .sf-item-value { color: var(--t2); }
+		/* Project rows sit flush with their chevron and a semibold name; chats are regular weight and indented. */
+		.sf-item[data-role^="tern-projects.project"] .sf-item-label { font-weight: 600; }
+		.sf-item[data-role^="tern-projects.project"] .sf-item-ic { color: var(--t2); }
+		.sf-item[data-role^="tern-projects.project"] .sf-item-value { min-width: 0; padding: 0; border-radius: 0; background: transparent; text-align: right; }
+		.sf-item[data-role^="tern-projects.project"]::before {
+			content: "";
+			flex: none;
+			width: 5px;
+			height: 5px;
+			margin: 0 0 0 1px;
+			border-right: 1px solid var(--t3);
+			border-bottom: 1px solid var(--t3);
+			transform: rotate(-45deg);
+			transition: transform 160ms var(--ease);
+		}
+		.sf-item[data-role="tern-projects.project-open"]::before { transform: rotate(45deg) translate(-1px, -1px); }
+		/* Chats that spawned subagents carry the same disclosure chevron as projects, folded until the
+		   row is opened. It hangs in the padding left of the icon: the negative margins cancel its 5px
+		   and the 8px gap, so a parent's icon lines up with every other chat's. `*=` also matches `in-`. */
+		.sf-item[data-role*="chat-parent"]::before {
+			content: "";
+			flex: none;
+			width: 5px;
+			height: 5px;
+			margin: 0 -6px 0 -7px;
+			border-right: 1px solid var(--t3);
+			border-bottom: 1px solid var(--t3);
+			transform: rotate(-45deg);
+			transition: transform 160ms var(--ease);
+		}
+		/* Inside a project the padding is 22px, so the chevron takes the middle of it. */
+		.sf-item[data-role^="tern-projects.in-chat-parent"]::before { margin: 0 -3px 0 -10px; }
+		.sf-item[data-role*="chat-parent-open"]::before { transform: rotate(45deg) translate(-1px, -1px); }
+		/* Child icons sit under the project icon: padding 8 + chevron 6 + gap 8. */
+		.sf-item[data-role="tern-projects.child"],
+		.sf-item[data-role="tern-projects.child-note"],
+		.sf-item[data-role="tern-projects.more"] { padding-left: 22px; }
+		.sf-item[data-role="tern-projects.more"] .sf-item-label { color: var(--t2); font-size: 12.5px; }
+		.sf-item[data-role="tern-projects.more"] .sf-item-ic { color: var(--t3); }
+		.sf-item[data-role="tern-projects.note"],
+		.sf-item[data-role="tern-projects.child-note"] { opacity: 1; }
+		.sf-item[data-role="tern-projects.note"] .sf-item-label,
+		.sf-item[data-role="tern-projects.child-note"] .sf-item-label { color: var(--t3); font-size: 12.5px; }
+		/* A chat running in a pane: a dot after the age. `-live` is this tab's chat (tinted row), `-away`
+		   one in another tab or session (dot only). Blinking accent while the agent works, steady warning
+		   hue while it waits for input, a hollow ring when idle, so idle differs by shape, not only colour. */
+		.sf-item[data-role^="tern-projects.child-live"],
+		.sf-item[data-role^="tern-projects.child-away"] { padding-left: 22px; }
+		/* A project's own chats nest one level under its row (role prefix `in-`): their icons line up
+		   under the project icon. Subagents sit one level (14px) in from their parent chat's icon. */
+		.sf-item[data-role^="tern-projects.in-"] { padding-left: 22px; }
+		.sf-item[data-role^="tern-projects.in-child"] { padding-left: 36px; }
+		/* Subagent rows stay visibly secondary: neutral tree icon and muted label. */
+		.sf-item[data-role$="child"] .sf-item-label,
+		.sf-item[data-role*="child-live"] .sf-item-label,
+		.sf-item[data-role*="child-away"] .sf-item-label { color: var(--t2); font-size: 12.5px; }
+		.sf-item[data-role$="child"] .sf-item-ic,
+		.sf-item[data-role*="child-live"] .sf-item-ic,
+		.sf-item[data-role*="child-away"] .sf-item-ic { color: var(--t3); }
+		.sf-item[data-role*="-live"] { background: var(--fill-1); }
+		.sf-item[data-role*="-live"] .sf-item-label { font-weight: 500; }
+		.sf-item[data-role*="-live"]::after,
+		.sf-item[data-role*="-away"]::after { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: transparent; box-shadow: inset 0 0 0 1px var(--t3); }
+		.sf-item[data-role$="-live-working"]::after,
+		.sf-item[data-role$="-away-working"]::after { background: var(--accent); box-shadow: none; animation: tp-working 1.8s steps(6) infinite; }
+		.sf-item[data-role$="-live-waiting"]::after,
+		.sf-item[data-role$="-away-waiting"]::after { background: var(--warn); box-shadow: none; animation: tp-waiting 900ms var(--tp-ease) 2; }
+		.sf-item.sel[data-role*="-live"] { background: var(--fill-3); }
+		.sf-item[data-role="tern-projects.result"] {
+			display: grid;
+			grid-template-columns: auto minmax(0, 1fr) auto;
+			column-gap: 8px;
+			row-gap: 1px;
+			align-items: center;
+			padding-top: 6px;
+			padding-bottom: 6px;
+		}
+		.sf-item[data-role="tern-projects.result"] .sf-item-ic { grid-column: 1; grid-row: 1; }
+		.sf-item[data-role="tern-projects.result"] .sf-item-label { grid-column: 2; grid-row: 1; }
+		.sf-item[data-role="tern-projects.result"] .sf-item-value { grid-column: 3; grid-row: 1; max-width: none; overflow: visible; }
+		.sf-item[data-role="tern-projects.result"] .sf-item-detail { grid-column: 2 / span 2; grid-row: 2; line-height: 1.35; }
+		.sf-item[data-role="tern-projects.result"] .sf-t-mark {
+			color: var(--t1);
+			background: var(--accent-tint-strong);
+			border-radius: 2px;
+			padding: 0 1px;
+		}
+	}
+	/* Section headings live in the list so they scroll with their rows: the name, its count, then the actions. */
+	.tp-sec-h {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 22px;
+		padding: 14px 4px 3px 8px;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--t2);
+	}
+	.tp-sec-h:first-child { padding-top: 2px; }
+	.tp-sec-h .tp-sec-l { flex: none; white-space: nowrap; }
+	.tp-sec-h .tp-sec-v { flex: none; white-space: nowrap; font-weight: 400; color: var(--t3); font-variant-numeric: tabular-nums; }
+
+	/* Empty states and banners ----------------------------------------------------- */
+	.tp-empty {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 4px;
+		margin: 6px 0 8px;
+		padding: 22px 16px 18px;
+		text-align: center;
+	}
+	.tp-empty-ic { display: inline-flex; margin-bottom: 6px; color: var(--t3); }
+	.tp-empty-t { font-size: 14px; font-weight: 600; color: var(--t1); }
+	.tp-empty-d { max-width: 280px; font-size: 12px; line-height: 1.45; color: var(--t3); }
+	.tp-empty-a { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 12px; }
+	.tp-banner {
+		display: flex;
+		align-items: flex-start;
+		gap: 8px;
+		padding: 8px 8px 8px 10px;
+		border-radius: var(--r-ctl);
+		font-size: 12px;
+		line-height: 1.4;
+		color: var(--t1);
+		background: var(--fill-2);
+	}
+	.tp-banner-ic { display: inline-flex; padding-top: 1px; color: var(--t3); }
+	.tp-banner > .sf-text { flex: 1 1 auto; min-width: 0; padding-top: 1px; }
+	.tp-banner-a { display: flex; gap: 4px; margin: -2px -2px -2px 0; }
+	.tp-banner.error { background: var(--bad-tint); }
+	.tp-banner.error .tp-banner-ic { color: var(--bad-ink); }
+	.tp-banner.warning { background: var(--warn-tint); }
+	.tp-banner.warning .tp-banner-ic { color: var(--warn-ink); }
+	.tp-banner.info .tp-banner-ic { color: var(--accent-ink); }
+
+	/* Inspector dock: one hairline separates it from the list that scrolls above. ----- */
+	.tp-dock {
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+		padding: 10px 8px 2px;
+		box-shadow: inset 0 1px 0 var(--l2);
+	}
+	/* The dock's content arrives with each new selection. */
+	.tp-dock-in { display: flex; flex-direction: column; gap: 3px; animation: tp-rise 200ms var(--tp-ease) both; }
+	.tp-dock-h { display: flex; align-items: flex-start; gap: 8px; }
+	.tp-dock-h > .sf-icon { margin-top: 1px; flex: none; }
+	.tp-dock-h > .tp-pin { margin-top: 1px; flex: none; color: var(--t3); }
+	[data-role="tern-projects.dock-title"] { flex: 1 1 auto; min-width: 0; font-weight: 600; line-height: 1.35; color: var(--t1); }
+	[data-role="tern-projects.dock-meta"], [data-role="tern-projects.dock-git"] { padding-left: 24px; font-size: 12px; color: var(--t2); font-variant-numeric: tabular-nums; }
+	.tp-dock-where { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 24px; }
+	.tp-dock-where > .sf-text { min-width: 0; }
+	[data-role="tern-projects.dock-path"] { flex: 1 1 auto; font: 11px var(--mono); color: var(--t3); }
+	[data-role="tern-projects.dock-branch"] { flex: none; max-width: 45%; font: 11px var(--mono); color: var(--t3); }
+	[data-role="tern-projects.dock-more"] { flex: none; font-size: 12px; color: var(--t3); }
+	[data-role="tern-projects.dock-preview"], [data-role="tern-projects.dock-recap"] { margin: 4px 0 0 24px; font-size: 12px; line-height: 1.45; color: var(--t2); }
+	/* Pull requests: one link per row, its text under the dock's other lines and cut at the edge. */
+	.tp-dock-prs { display: flex; flex-direction: column; align-items: stretch; min-width: 0; margin: 4px 0 0 15px; }
+	.tp-dock-prs .tp-btn { justify-content: flex-start; font-weight: 400; }
+	[data-role="tern-projects.dock-prs-title"] { padding-left: 9px; font-size: 12px; color: var(--t3); }
+	.tp-dock-a { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 0; }
+
+	/* Settings ------------------------------------------------------------------------ */
+	.tp-settings { display: flex; flex: 1 1 0; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; padding-bottom: 12px; }
+	.tp-sec-t { margin: 12px 8px 0; font-size: 12px; font-weight: 600; color: var(--t2); }
+	.tp-sec-t:first-child { margin-top: 2px; }
+	.tp-card { display: flex; flex-direction: column; border-radius: var(--r-ctl); background: var(--fill-1); }
+	.tp-set { display: flex; align-items: center; gap: 12px; padding: 10px 12px; }
+	.tp-set + .tp-set { box-shadow: inset 0 1px 0 var(--l1); }
+	.tp-set.kfocus { border-radius: var(--r-ctl); box-shadow: inset 0 0 0 2px var(--accent) !important; }
+	.tp-set-l { flex: 1 1 0; min-width: 0; }
+	.tp-set-t { font-weight: 500; color: var(--t1); }
+	.tp-set-d { margin-top: 2px; font-size: 12px; line-height: 1.4; color: var(--t3); }
+	.tp-set-c { flex: none; display: flex; }
+	.tp-keys { padding: 6px 12px; }
+	.tp-kbd-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; font-size: 12.5px; color: var(--t2); }
+	.tp-shortcut-controls { display: flex; align-items: center; justify-content: flex-end; gap: 4px; max-width: 65%; }
+	.tp-shortcut-keys { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+
+	/* Dialogs ------------------------------------------------------------------------- */
+	.tp-form { display: flex; flex-direction: column; gap: 6px; padding: 2px 6px 4px; }
+	.tp-label { display: flex; align-items: baseline; justify-content: space-between; margin: 12px 0 0; line-height: 1.2; }
+	.tp-label:first-child { margin-top: 0; }
+	.tp-label-t { font-size: 12px; font-weight: 500; color: var(--t2); }
+	.tp-label-h { font-size: 12px; color: var(--t3); }
+	.tp-form .sf-input[data-role="tern-projects.field-invalid"] { box-shadow: inset 0 0 0 1px var(--bad); }
+	.tp-note { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; color: var(--t2); }
+	.tp-note.error { color: var(--bad-ink); }
+	.tp-note.warning { color: var(--warn-ink); }
+	.tp-note.muted { color: var(--t3); }
+	.tp-icons { display: grid; grid-template-columns: repeat(6, minmax(0, 34px)); gap: 6px; }
+	.tp-tools { display: grid; grid-template-columns: repeat(7, minmax(0, 34px)); gap: 6px; }
+	.tp-ico {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 32px;
+		border-radius: var(--r-chip);
+		color: var(--t2);
+		background: var(--fill-1);
+		cursor: pointer;
+		transition: background 120ms var(--ease), color 120ms var(--ease);
+	}
+	.tp-ico:hover { color: var(--t1); background: var(--fill-2); }
+	.tp-ico.on { color: var(--t1); background: var(--sel-bg); box-shadow: inset 0 0 0 1px var(--accent); }
+	.tp-ico.on .sf-icon { color: var(--t1); }
+	.tp-folders { display: flex; flex-direction: column; border-radius: var(--r-ctl); background: var(--fill-1); overflow: hidden; }
+	.tp-folder { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 8px 0 10px; }
+	.tp-folder + .tp-folder { box-shadow: inset 0 1px 0 var(--l1); }
+	.tp-folder > .sf-icon { flex: none; color: var(--t3); }
+	.tp-folder.primary > .sf-icon { color: var(--t1); }
+	.tp-folder > .sf-icon[data-tone] { color: var(--tc); }
+	.tp-folder.omitted { opacity: 0.72; }
+	.tp-folder-slot { display: flex; align-items: center; justify-content: flex-end; gap: 2px; flex: none; min-width: 52px; }
+	.tp-folder.empty { min-height: 44px; color: var(--t3); font-size: 12px; }
+	.tp-folder.empty.invalid { box-shadow: inset 0 0 0 1px var(--bad); border-radius: var(--r-ctl); }
+	.tp-folder-empty { flex: 1 1 auto; }
+	[data-role="tern-projects.path"] { min-width: 0; font: 12px var(--mono); color: var(--t1); }
+	/* Chips name a fact about the row they sit in. */
+	.tp-tag {
+		flex: none;
+		padding: 2px 6px;
+		border-radius: var(--r-chip);
+		font-size: 11px;
+		font-weight: 500;
+		color: var(--t2);
+		background: var(--fill-2);
+	}
+	.tp-tag.warn { color: var(--warn-ink); background: var(--warn-tint); }
+	/* Dialog footers mirror Tern's sheets: Cancel at the far left, the action at the right. */
+	.tp-foot { display: flex; align-items: center; gap: 8px; margin: 6px -6px -6px; padding: 10px 10px; border-top: 1px solid var(--l1); }
+	.tp-foot .tp-btn { height: 30px; padding: 0 16px; }
+	.tp-subject { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: var(--r-ctl); background: var(--fill-1); }
+	.tp-subject > .sf-icon { flex: none; margin-top: 1px; }
+	.tp-subject-t { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+	[data-role="tern-projects.subject-title"] { font-weight: 600; color: var(--t1); }
+	[data-role="tern-projects.subject-meta"] { font-size: 12px; color: var(--t3); font-variant-numeric: tabular-nums; }
+	.tp-targets { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: var(--r-ctl); background: var(--fill-1); }
+	.tp-targets [data-role="tern-projects.path"] { font-size: 11px; color: var(--t2); }
+	[data-role="tern-projects.more-line"] { font-size: 12px; color: var(--t3); }
+	.tp-loading { display: flex; align-items: center; gap: 8px; padding: 6px 2px; font-size: 12px; color: var(--t3); }
+	.tp-cmd { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 10px; border-radius: var(--r-ctl); background: var(--fill-1); }
+	[data-role="tern-projects.command"] { font: 12px var(--mono); }
+
+	/* Overlay cards and menus: an opaque face, never see-through. */
+	.sf-overlay[data-role^="tern-projects."] .sf-ov-card { background: var(--bg-6); backdrop-filter: none; }
+	/* The menu opens at its row's left edge, so it must be narrower than the panel by that inset. */
+	.sf-overlay[data-role="tern-projects.menu"] .sf-ov-card { max-width: calc(100% - 16px); }
+	[data-role="tern-projects.menu"] .sf-item { min-height: 28px; padding: 0 8px; gap: 8px; font-size: 13px; }
+	[data-role="tern-projects.menu"] .sf-item .sf-item-ic { color: var(--t2); }
+	[data-role="tern-projects.menu"] .sf-item[data-role="tern-projects.menu-danger"] .sf-item-label,
+	[data-role="tern-projects.menu"] .sf-item[data-role="tern-projects.menu-danger"] .sf-item-ic { color: var(--bad-ink); }
+	[data-role="tern-projects.menu"] .sf-rule { margin: 3px 6px; min-height: 0; height: 1px; padding: 0; background: var(--l2); }
+	/* Harness pickers keep the harness tint on their glyphs. */
+	[data-role="tern-projects.picker"] .pk-row[data-tone] .pk-lead { color: var(--tc); }
+
+	/* ASCII figures: a label row with its reading, then grid rows in the terminal mono at a fixed 12px
+	   pitch; blanks are no-break spaces so rows keep width. */
+	.tp-fig { display: flex; flex-direction: column; padding: 6px 8px 7px; border-radius: var(--r-ctl); background: var(--fill-1); }
+	.tp-fig-l { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; font-size: 12px; font-weight: 500; white-space: nowrap; color: var(--t2); }
+	.tp-fig-l .tp-fig-v { font-weight: 400; color: var(--t3); font-variant-numeric: tabular-nums; }
+	.tp-fig-r { font: 10.5px var(--mono); line-height: 12px; letter-spacing: 0; white-space: pre; color: var(--t2); }
+	.tp-fig-rs { display: flex; font: 10.5px var(--mono); line-height: 12px; letter-spacing: 0; white-space: pre; color: var(--t2); }
+	.tp-fig-r .w, .tp-fig-rs .w { color: var(--accent-ink); }
+	.tp-fig-r .q, .tp-fig-rs .q { color: var(--t1); }
+	.tp-fig-r .i, .tp-fig-rs .i { color: var(--t3); }
+	.tp-dock .tp-fig { margin: 6px 0 2px; }
+	/* The activity grid is drawn whole and uncovered from the oldest week; the peak day pops last. */
+	.tp-fig.heat .tp-fig-r, .tp-fig.heat .tp-fig-rs { mask-image: linear-gradient(90deg, #000 40%, transparent 60%); mask-size: 250% 100%; animation: tp-uncover 620ms var(--tp-ease) both; }
+	.tp-fig.heat .w { animation: tp-pop 360ms var(--tp-press) 420ms both; }
+	.tp-fig.index { animation: tp-rise 260ms var(--tp-ease) both; }
+	/* Readouts under the new-chat button: counted facts, digits roll when a value changes.
+	   A narrow sidebar wraps whole cells; a label never breaks between its characters. */
+	.tp-stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-height: 20px; padding: 0 2px; }
+	.tp-stat { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+	.tp-stat-l { font-size: 12px; color: var(--t3); }
+	.tp-stat-n { font-size: 12px; font-weight: 500; color: var(--t1); font-variant-numeric: tabular-nums; -stencil-text-effect: numeric; -stencil-text-duration: 320ms; -stencil-text-offset: 0 7px; }
+	.tp-stat-n.w { color: var(--warn-ink); }
+
+/* Chat preview drawer: your turns right, the agent's left. */
+	[data-role="tern-projects.preview"] {
+		.tp-chat {
+			display: flex;
+			flex-direction: column;
+			gap: 10px;
+			padding: 12px 14px 24px;
+			font-family: var(--sans);
+			font-size: 13px;
+			color: var(--t1);
+		}
+		.tp-chat-meta { align-self: center; max-width: 100%; font-size: 11.5px; text-align: center; overflow-wrap: anywhere; color: var(--t3); }
+		.tp-chat-msg {
+			max-width: 85%;
+			min-width: 0;
+			padding: 8px 12px;
+			border-radius: 12px;
+			overflow-wrap: anywhere;
+		}
+		.tp-chat-msg.user {
+			align-self: flex-end;
+			border-bottom-right-radius: 4px;
+			background: var(--accent-tint-strong);
+		}
+		.tp-chat-msg.agent {
+			align-self: flex-start;
+			border-bottom-left-radius: 4px;
+			background: var(--fill-2);
+			box-shadow: 0 0 0 1px var(--l2);
+		}
+		.tp-chat-who { margin-bottom: 4px; font-size: 11px; font-weight: 600; color: var(--t3); }
+		.tp-chat-msg.user .tp-chat-who { text-align: right; }
+	}
+
+	/* Reduced motion: Tern's engine already holds travel; the loops stop here. The torus is drawn by a
+	   timer, so its rows go and the figure keeps its label and reading. A hidden panel rests. */
+	&.sf-still [data-role="tern-projects.rows"] .sf-item::after { animation: none; }
+	&.sf-still .tp-fig.index .tp-fig-r { display: none; }
+	&.sf-paused [data-role="tern-projects.rows"] .sf-item::after { animation-play-state: paused; }
+}
+/* Motion adapted from oil-ui's oil-motion-effect (https://github.com/oil-oil/oil-ui, MIT, © 2026 oil-oil):
+   press feedback, travelling plate, revealed data, thinking pulse. */
+/* Stepped on purpose: 12 paints a turn. A smooth loop keeps the window redrawing at 60 fps for as long as an agent works. */
+@keyframes tp-working {
+	0% { opacity: 1; box-shadow: 0 0 0 0 var(--accent-border); }
+	50% { opacity: 0.5; box-shadow: 0 0 0 4px transparent; }
+	100% { opacity: 1; box-shadow: 0 0 0 0 transparent; }
+}
+@keyframes tp-waiting { from { box-shadow: 0 0 0 0 var(--warn-tint-strong); } to { box-shadow: 0 0 0 7px transparent; } }
+@keyframes tp-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes tp-uncover { from { mask-position: 100% 0; } to { mask-position: 0 0; } }
+@keyframes tp-pop { from { opacity: 0; transform: scale(0.4); } to { opacity: 1; transform: none; } }

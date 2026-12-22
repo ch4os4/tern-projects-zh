@@ -1,0 +1,6 @@
+bin/
+indexer/target/
+tern.d.luau
+.DS_Store
+release/
+__pycache__/

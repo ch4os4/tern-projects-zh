@@ -1,0 +1,14 @@
+schema = 1
+id = "tern-projects-zh"
+name = "项目"
+version = "0.3.0"
+description = "中文的项目侧栏与 agent 历史搜索：整合 Codex、Claude Code、OMP、Pi、OpenCode、Cursor 的会话。"
+icon = "folder"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles.css"]
+
+[[blocks]]
+id = "panel"
+title = "项目"
+icon = "folder"
