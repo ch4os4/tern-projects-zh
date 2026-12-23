@@ -22,9 +22,11 @@ local function check(value, message)
     assertions += 1
 end
 local hooks, routes = {}, {}
+local sent, focused, fail, warnings = {}, 0, false, {}
 tern = {
     on = function(name, fn) hooks[name] = fn end,
     route = {link = function(fn) table.insert(routes, fn) end},
+    log = {warn = function(msg) table.insert(warnings, msg) end},
 }
 local PANEL = "tern-projects-zh.panel"
 local panes = {
@@ -35,11 +37,13 @@ local panes = {
     {pane = 200, kind = "plugin", block = PANEL, tab = 2, cwd = "/other"},
     {pane = 3, kind = "terminal", tab = 2, cwd = "/c"},
 }
-local sent, focused = {}, 0
 local cx = {session = {
     panes = function() return panes end,
     focused = function() return focused end,
-    event = function(_, pane, ev) table.insert(sent, {pane = pane, act = ev.act, value = ev.value}) end,
+    event = function(_, pane, ev)
+        if fail and pane == 200 then error("pane not running") end
+        table.insert(sent, {pane = pane, act = ev.act, value = ev.value})
+    end,
 }}
 local function find(id) for _, p in panes do if p.pane == id then return p end end end
 local function take()
@@ -78,6 +82,14 @@ hooks.cwd({pane = 1, path = "/a/again"}, cx)
 check(#take() == 0, "the previously followed terminal no longer moves the panel")
 focus(3)
 check(only(take(), 200, "/c"), "a focus only moves the panel in its own tab")
+fail = true
+focus(3)
+check(#take() == 0, "a panel that cannot receive yet does not break the focus handler")
+focus(3)
+check(#warnings == 1 and #take() == 0, "a repeatedly failing send warns once")
+fail = false
+focus(3)
+check(only(take(), 200, "/c"), "the next focus delivers the folder again")
 focused = 100
 find(2).cwd = "/b/later"
 check(refresh(100).handled and only(take(), 100, "/b/later"), "Refresh sends the followed terminal's current folder")

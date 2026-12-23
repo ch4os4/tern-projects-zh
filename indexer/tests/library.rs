@@ -272,6 +272,43 @@ fn project_pins_keep_newest_first_and_survive_an_index_rebuild() {
 }
 
 #[test]
+fn manual_project_order_keeps_unlisted_slots_and_never_adds_pins() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let app = home.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    seed(&home, "app", &app, 100);
+    run(&db, &home, &["index"]);
+    let order = |keys: Value, pinned: bool| {
+        library(&db, &home, json!({"op":"project-order","keys":keys,"pinned":pinned}))["settings"].clone()
+    };
+    assert_eq!(snapshot(&db, &home)["settings"]["project_order"], json!([]));
+    order(json!(["project:1", "discovered:/hidden", "project:2"]), false);
+    // A row the panel no longer lists keeps its slot; a new one is added; a repeat counts once.
+    assert_eq!(
+        order(json!(["project:3", "project:2", "project:2", "project:1"]), false)["project_order"],
+        json!(["project:3", "discovered:/hidden", "project:2", "project:1"])
+    );
+    std::fs::remove_file(&db).unwrap();
+    run(&db, &home, &["index"]);
+    assert_eq!(
+        snapshot(&db, &home)["settings"]["project_order"],
+        json!(["project:3", "discovered:/hidden", "project:2", "project:1"]),
+        "the order outlives the index"
+    );
+    for key in ["project:1", "project:2"] {
+        library(&db, &home, json!({"op":"project-pin","key":key,"pinned":true}));
+    }
+    let settings = order(json!(["project:1", "project:9", "project:2"]), true);
+    assert_eq!(settings["pinned_projects"], json!(["project:1", "project:2"]), "a row that is not pinned stays unpinned");
+    assert_eq!(settings["project_order"].as_array().unwrap().len(), 4, "pins sort apart from the other rows");
+    assert_eq!(order(json!([]), true)["pinned_projects"], json!(["project:1", "project:2"]), "no keys never unpins");
+    assert_eq!(order(json!([]), false)["project_order"], json!([]), "no keys returns to the automatic order");
+    assert!(fails(&db, &home, json!({"op":"project-order","keys":["app"],"pinned":false})).contains("invalid project key"));
+}
+
+#[test]
 fn curated_filter_precedes_fts_count_and_paging() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -632,7 +669,7 @@ fn source_ignores_hide_everywhere_and_survive_migration_rebuild_and_unignore() {
         conn.execute("INSERT INTO project_folders VALUES(?,0,?)", rusqlite::params![id, path(folder)]).unwrap();
     }
     let before = snapshot(&db, &home);
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
     assert_eq!(before["ignored_sources"], json!([]));
     assert_eq!(before["settings"]["icon_style"], "monochrome");
     assert_eq!(uids(&before["pinned"]), ["omp:sub"]);
@@ -1029,7 +1066,7 @@ fn project_defaults_survive_and_validate() {
 }
 
 #[test]
-fn library_v4_upgrades_to_v5_without_losing_rows() {
+fn library_v4_upgrades_without_losing_rows() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let folder = home.join("project");
@@ -1066,7 +1103,7 @@ fn library_v4_upgrades_to_v5_without_losing_rows() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     assert_eq!(project(&snap, "1")["name"], "Legacy");
     assert!(project(&snap, "1")["default_harness"].is_null());
@@ -1075,6 +1112,224 @@ fn library_v4_upgrades_to_v5_without_losing_rows() {
     assert_eq!(snap["settings"]["default_harness"], "omp");
     let archived = library(&db, &home, json!({"op":"archived","limit":50,"offset":0}));
     assert_eq!(uids(&archived["sessions"]), ["omp:archived"]);
+}
+
+#[test]
+fn chats_update_changes_every_chat_or_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let folder = home.join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    seed(&home, "a", &folder, 100);
+    seed(&home, "b", &folder, 200);
+    run(&db, &home, &["index"]);
+    let pair = json!(["omp:a", "omp:b"]);
+
+    library(&db, &home, json!({"op":"chats-update","uids":pair,"archived":true}));
+    let archived = library(&db, &home, json!({"op":"archived","limit":50,"offset":0}));
+    let mut got = uids(&archived["sessions"]);
+    got.sort();
+    assert_eq!(got, ["omp:a", "omp:b"]);
+    assert!(uids(&snapshot(&db, &home)["recent"]).is_empty());
+
+    library(&db, &home, json!({"op":"chats-update","uids":pair,"archived":false}));
+    let snap = snapshot(&db, &home);
+    let mut got = uids(&snap["recent"]);
+    got.sort();
+    assert_eq!(got, ["omp:a", "omp:b"]);
+
+    fails(&db, &home, json!({"op":"chats-update","uids":pair,"archived":true,"assignment":{"mode":"project","project_id":"99"}}));
+    let snap = snapshot(&db, &home);
+    let mut got = uids(&snap["recent"]);
+    got.sort();
+    assert_eq!(got, ["omp:a", "omp:b"], "failed batch must leave both unarchived");
+
+    fails(&db, &home, json!({"op":"chats-update","uids":[],"archived":true}));
+    let many: Vec<String> = (0..201).map(|i| format!("omp:{i}")).collect();
+    fails(&db, &home, json!({"op":"chats-update","uids":many,"archived":true}));
+    fails(&db, &home, json!({"op":"chats-update","uids":[""],"archived":true}));
+}
+
+#[test]
+fn unread_marks_survive_a_rebuild_and_reach_marked() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let folder = home.join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    seed(&home, "a", &folder, 100);
+    run(&db, &home, &["index"]);
+
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:a"],"unread":true}));
+    let snap = snapshot(&db, &home);
+    assert_eq!(snap["recent"][0]["unread"], true);
+    assert_eq!(uids(&snap["marked"]), ["omp:a"]);
+
+    std::fs::remove_file(&db).unwrap();
+    run(&db, &home, &["index"]);
+    assert_eq!(uids(&snapshot(&db, &home)["marked"]), ["omp:a"]);
+
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:a"],"unread":false}));
+    assert!(uids(&snapshot(&db, &home)["marked"]).is_empty());
+}
+
+#[test]
+fn snoozed_chats_leave_the_lists_until_due() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let folder = home.join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    let parent_file = seed(&home, "first", &folder, 200);
+    seed(&home, "second", &folder, 100);
+    let nested = parent_file.parent().unwrap().join("first");
+    std::fs::create_dir_all(&nested).unwrap();
+    let records = [
+        json!({"type":"session","id":"child","cwd":folder,"timestamp":190,"parentSession":parent_file.to_string_lossy()}),
+        json!({"type":"message","timestamp":195,"message":{"role":"user","content":[{"type":"text","text":"child work"}]}}),
+    ];
+    std::fs::write(
+        nested.join("Worker.jsonl"),
+        records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    run(&db, &home, &["index"]);
+    library(&db, &home, json!({"op":"chat-update","uid":"omp:first","pinned":true}));
+    let pid = create(&db, &home, "Repo", json!([folder.to_string_lossy()]));
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let until = now + 3_600_000;
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:first"],"snooze_until_ms":until}));
+    let snap = snapshot(&db, &home);
+    let proj = project(&snap, &pid);
+    assert_eq!(proj["count"], 1);
+    assert_eq!(uids(&proj["sessions"]), ["omp:second"]);
+    assert_eq!(uids(&snap["pinned"]), [] as [&str; 0]);
+    assert!(!uids(&snap["recent"]).contains(&"omp:first"));
+    assert_eq!(uids(&snap["snoozed"]), ["omp:first"]);
+    assert_eq!(snap["snoozed"][0]["snooze_until_ms"], until);
+
+    let disc = library(&db, &home, json!({"op":"snapshot","view":"discovered","per":25,"recent":15}));
+    let group = disc["projects"].as_array().unwrap().iter().find(|g| g["sessions"].as_array().unwrap().iter().any(|s| s["uid"] == "omp:second")).unwrap();
+    assert_eq!(uids(&group["sessions"]), ["omp:second"]);
+
+    let found = run(&db, &home, &["query", "--q", "needle"]);
+    assert!(uids(&found["sessions"]).contains(&"omp:first"), "query still finds snoozed chats");
+
+    let err = fails(&db, &home, json!({"op":"chats-update","uids":["omp:first"],"snooze_until_ms":1}));
+    assert!(err.contains("提醒时间"), "{err}");
+
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:first"],"snooze_until_ms":null,"unread":true}));
+    assert_eq!(snapshot(&db, &home)["recent"][0]["unread"], true);
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:first"],"snooze_until_ms":until}));
+    assert_eq!(snapshot(&db, &home)["snoozed"][0]["unread"], false, "snoozing clears unread");
+
+    let conn = rusqlite::Connection::open(temp.path().join("library.sqlite")).unwrap();
+    conn.execute("UPDATE chat_state SET snooze_until_ms=1 WHERE uid='omp:first'", []).unwrap();
+    drop(conn);
+    let snap = snapshot(&db, &home);
+    assert!(uids(&snap["recent"]).contains(&"omp:first"));
+    assert!(uids(&snap["marked"]).contains(&"omp:first"));
+    assert!(uids(&snap["snoozed"]).is_empty());
+
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:first"],"snooze_until_ms":null}));
+    assert!(uids(&snapshot(&db, &home)["marked"]).is_empty());
+}
+
+#[test]
+fn pinned_child_follows_parent_reminder() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let folder = home.join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    let parent_file = seed(&home, "parent", &folder, 200);
+    let nested = parent_file.parent().unwrap().join("parent");
+    std::fs::create_dir_all(&nested).unwrap();
+    let records = [
+        json!({"type":"session","id":"child","cwd":folder,"timestamp":190,"parentSession":parent_file.to_string_lossy()}),
+        json!({"type":"message","timestamp":195,"message":{"role":"user","content":[{"type":"text","text":"child work"}]}}),
+    ];
+    std::fs::write(nested.join("Child.jsonl"), records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    run(&db, &home, &["index"]);
+    library(&db, &home, json!({"op":"chat-update","uid":"omp:child","pinned":true}));
+    assert_eq!(uids(&snapshot(&db, &home)["pinned"]), ["omp:child"]);
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:parent"],"snooze_until_ms":until}));
+    assert!(uids(&snapshot(&db, &home)["pinned"]).is_empty(), "pinned child leaves pinned while its parent is snoozed");
+    library(&db, &home, json!({"op":"chats-update","uids":["omp:parent"],"snooze_until_ms":null}));
+    assert_eq!(uids(&snapshot(&db, &home)["pinned"]), ["omp:child"], "pinned child returns when the reminder is cleared");
+}
+
+#[test]
+fn automatic_order_can_follow_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let f1 = home.join("one");
+    let f2 = home.join("two");
+    std::fs::create_dir_all(&f1).unwrap();
+    std::fs::create_dir_all(&f2).unwrap();
+    seed(&home, "newer-chat", &f1, 2000);
+    seed(&home, "older-chat", &f2, 1000);
+    run(&db, &home, &["index"]);
+    let p1 = create(&db, &home, "Older", json!([f1.to_string_lossy()]));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let p2 = create(&db, &home, "Newer", json!([f2.to_string_lossy()]));
+
+    let snap = snapshot(&db, &home);
+    let ids: Vec<&str> = snap["projects"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [p1.as_str(), p2.as_str()]);
+
+    fails(&db, &home, json!({"op":"settings-update","project_sort":"name"}));
+    let res = library(&db, &home, json!({"op":"settings-update","project_sort":"created"}));
+    assert_eq!(res["settings"]["project_sort"], "created");
+    assert_eq!(snapshot(&db, &home)["settings"]["project_sort"], "created");
+    let snap = snapshot(&db, &home);
+    let ids: Vec<&str> = snap["projects"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [p2.as_str(), p1.as_str()]);
+
+    // Group two gains the most recently updated chat, but group one's earliest chat started later.
+    seed(&home, "bump", &f2, 5000);
+    run(&db, &home, &["index"]);
+    library(&db, &home, json!({"op":"settings-update","project_sort":"updated"}));
+    let disc = library(&db, &home, json!({"op":"snapshot","view":"discovered","per":25,"recent":15}));
+    let roots: Vec<&str> = disc["projects"].as_array().unwrap().iter().map(|g| g["root"].as_str().unwrap()).collect();
+    assert!(roots[0].ends_with("two"), "{roots:?}");
+    library(&db, &home, json!({"op":"settings-update","project_sort":"created"}));
+    let disc = library(&db, &home, json!({"op":"snapshot","view":"discovered","per":25,"recent":15}));
+    let roots: Vec<&str> = disc["projects"].as_array().unwrap().iter().map(|g| g["root"].as_str().unwrap()).collect();
+    assert!(roots[0].ends_with("one") && roots[1].ends_with("two"), "{roots:?}");
+}
+
+#[test]
+fn one_hidden_folder_can_return() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let r1 = home.join("r1");
+    let r2 = home.join("r2");
+    std::fs::create_dir_all(&r1).unwrap();
+    std::fs::create_dir_all(&r2).unwrap();
+    seed(&home, "a", &r1, 100);
+    seed(&home, "b", &r2, 200);
+    run(&db, &home, &["index"]);
+    let disc = library(&db, &home, json!({"op":"snapshot","view":"discovered","per":25,"recent":15}));
+    let roots: Vec<String> = disc["projects"].as_array().unwrap().iter().map(|g| g["root"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(roots.len(), 2);
+    library(&db, &home, json!({"op":"root-hide","root":roots[0]}));
+    library(&db, &home, json!({"op":"root-hide","root":roots[1]}));
+    let res = library(&db, &home, json!({"op":"root-unhide","root":roots[0]}));
+    assert_eq!(res, json!({"hidden":1}));
+    let disc = library(&db, &home, json!({"op":"snapshot","view":"discovered","per":25,"recent":15}));
+    let left: Vec<&str> = disc["projects"].as_array().unwrap().iter().map(|g| g["root"].as_str().unwrap()).collect();
+    assert_eq!(left, [roots[0].as_str()]);
+    let res = library(&db, &home, json!({"op":"root-unhide","root":roots[0]}));
+    assert_eq!(res, json!({"hidden":1}));
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -1335,6 +1590,7 @@ fn relocate_runs_omp_and_moves_library_paths() {
     library(&db, &home, json!({"op":"project-pin","key":project_key,"pinned":true}));
     library(&db, &home, json!({"op":"project-pin","key":new_key,"pinned":true}));
     library(&db, &home, json!({"op":"project-pin","key":old_key,"pinned":true}));
+    library(&db, &home, json!({"op":"project-order","keys":[old_key, project_key],"pinned":false}));
     let hidden_extra = home.join("hidden-extra").to_str().unwrap().to_owned();
     library(&db, &home, json!({"op":"root-hide","root":hidden_extra}));
     library(&db, &home, json!({"op":"root-hide","root":from}));
@@ -1433,6 +1689,7 @@ fn relocate_runs_omp_and_moves_library_paths() {
         json!([new_key, project_key]),
         "pins keep order, follow the moved root and drop the duplicate"
     );
+    assert_eq!(after["settings"]["project_order"], json!([new_key, project_key]), "the manual order follows the moved root");
     let conn = rusqlite::Connection::open(db.with_file_name("library.sqlite")).unwrap();
     let hidden_raw: String = conn
         .query_row(

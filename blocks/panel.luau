@@ -18,6 +18,8 @@ local SEARCH_FIELD = "main.searchbox.query"
 local NULL = (tern.json :: any).null
 local LAUNCH_CLAIM_LIFETIME = 10 -- seconds; window.luau rejects claims outside the same bound
 local launch_nonce = 0
+-- Every tab has its own sidebar, all in this one host VM: a saved order reaches the others through this.
+local panels: {[any]: boolean} = {}
 local cancel_flow: (any) -> ()
 
 local function pane_alive(id: number): boolean
@@ -36,7 +38,10 @@ local function project_key(s: any, p: any): string
 	if (p._kind or (if s.view == "mine" then "project" else "dir")) == "project" then return "project:" .. tostring(p.id) end
 	return "discovered:" .. tostring(p.root)
 end
-local function project_name(p: any): string return p.name or p.label or fmt.basename(p.root or "") end
+local function project_name(p: any): string
+	local name = p.name or p.label or fmt.basename(p.root or "")
+	return if name == "" then "未命名项目" else name
+end
 local function first_folder(p: any): string?
 	if (p._kind or "project") == "project" then
 		local first = (p.folders or {})[1]
@@ -88,54 +93,99 @@ local function reveal_recents(s: any)
 	if idx then s.page = math.floor((idx - 1) / PAGE) end
 end
 
--- A chat runs in some pane when that pane's key names its session id. The window sends every
--- session's live panes as `live-state` (see window.luau): each pane's key (its omp session file,
--- else its command line), its agent state, `here` for panes in this sidebar's tab, and `unread`
--- for an agent whose turn ended while its pane was not focused. Returns the state, whether the
--- chat runs in this tab, and whether any of its panes is unread; a pane in this tab wins over
--- one elsewhere.
-local function live_state(s: any, chat: any): (string?, boolean, boolean)
+-- A chat runs in some pane when that pane's key names its session id. Returns state, here,
+-- unread and failed across its live panes; a pane in this tab wins over one elsewhere, and a
+-- working state supersedes an earlier failure and its unread turn.
+local triage = {}
+local function live_state(s: any, chat: any): (string?, boolean, boolean, boolean)
 	local id = string.match(chat.uid or "", "^[^:]+:(.+)$") or ""
-	if id == "" then return nil, false, false end
-	local state: string?, here, unread = nil, false, false
+	if id == "" then return nil, false, false, false end
+	local state: string?, here, unread, failed = nil, false, false, false
 	for _, entry in s.live :: { any } do
 		if type(entry.key) == "string" and string.find(entry.key, id, 1, true) then
 			if entry.unread == true then unread = true end
+			if entry.failed == true then failed = true end
 			if entry.here == true and not here then state, here = entry.state or "idle", true
 			elseif state == nil then state = entry.state or "idle" end
 		end
 	end
-	return state, here, unread
+	if failed and state == "working" then unread, failed = false, false end
+	return state, here, unread, failed
 end
 
--- Chats that need you elsewhere, listed first as t3code's and Orca's sidebars list them: a prompt
--- waiting for an answer, then a turn that ended unseen. Chats in this tab are already on screen.
--- Also returns their uids joined, so a live-state change rebuilds the rows only when this set moves.
--- shortcut: only chats the panel holds (pinned, each group's listed chats, Recents); look older live chats up by session id when one goes missing.
-local function attention_chats(s: any): ({any}, string)
-	local waiting, unseen, seen = {}, {}, {}
+function triage.is_due(chat: any): boolean
+	return type(chat.snooze_until_ms) == "number" and chat.snooze_until_ms <= os.time() * 1000
+end
+-- What a chat's row says beside its age: the most urgent thing only.
+function triage.chat_mark(chat: any, state: string?, unread: boolean, failed: boolean): (string?, string?)
+	if state == "waiting_input" then return "等待输入", "warning" end
+	if failed then return "失败", "error" end
+	if triage.is_due(chat) then return "已到时间", "accent" end
+	if unread or chat.unread == true then return "未读", "accent" end
+	return nil, nil
+end
+
+-- Chats that need you lead; while the 工作中 section is open it lists working chats (this tab's
+-- included) that 需要你 does not. Returns (attention, working, unlisted, signature).
+-- shortcut: live-only chats the panel holds (marked always; pinned, groups, Recents, snoozed while live) are counted for 工作中; only marked chats appear in 需要你 without a pane.
+local function attention_chats(s: any): ({any}, {any}, number, string)
+	local waiting, failed, due, unseen, working, seen = {}, {}, {}, {}, {}, {}
+	local function rank(chat: any, state: string?, here: boolean, unread: boolean, is_failed: boolean)
+		local label = triage.chat_mark(chat, state, unread, is_failed)
+		if label and not here then
+			if label == "等待输入" then table.insert(waiting, chat)
+			elseif label == "失败" then table.insert(failed, chat)
+			elseif label == "已到时间" then table.insert(due, chat)
+			else table.insert(unseen, chat) end
+		elseif state == "working" then
+			table.insert(working, chat)
+		end
+	end
 	local function consider(chat: any)
 		if type(chat) ~= "table" or type(chat.uid) ~= "string" or seen[chat.uid] then return end
 		seen[chat.uid] = true
-		local state, here, unread = live_state(s, chat)
-		if here then return end
-		if state == "waiting_input" then table.insert(waiting, chat) elseif unread then table.insert(unseen, chat) end
+		local state, here, unread, is_failed = live_state(s, chat)
+		rank(chat, state, here, unread, is_failed)
 	end
+	for _, chat in s.marked or {} do consider(chat) end
 	if #s.live > 0 then
 		for _, chat in s.pinned do consider(chat) end
 		for _, p in s.projects do for _, chat in p.sessions or {} do consider(chat) end end
 		for _, chat in s.recent do consider(chat) end
+		for _, chat in s.snoozed or {} do consider(chat) end
 	end
-	table.move(unseen, 1, #unseen, #waiting + 1, waiting)
+	local attention = waiting
+	table.move(failed, 1, #failed, #attention + 1, attention)
+	table.move(due, 1, #due, #attention + 1, attention)
+	table.move(unseen, 1, #unseen, #attention + 1, attention)
+	local unlisted = 0
+	for _, e in s.live :: { any } do
+		if e.state == "working" then
+			local matched = false
+			if type(e.key) == "string" then
+				for uid in seen do
+					local id = string.match(uid, "^[^:]+:(.+)$") or ""
+					if id ~= "" and string.find(e.key, id, 1, true) then matched = true; break end
+				end
+			end
+			if not matched then unlisted += 1 end
+		end
+	end
 	local uids = {}
-	for i, chat in waiting do uids[i] = chat.uid end
-	return waiting, table.concat(uids, "\n")
+	for i, chat in attention do uids[#uids + 1] = chat.uid end
+	if s.show_working then
+		uids[#uids + 1] = "--"
+		for _, chat in working do uids[#uids + 1] = chat.uid end
+		uids[#uids + 1] = "unlisted:" .. tostring(unlisted)
+	end
+	return attention, working, unlisted, table.concat(uids, "\n")
 end
 
 -- Rows -----------------------------------------------------------------------------------
 
 local function rebuild(s: any)
 	local old_index = table.find(s.order, s.sel)
+	local old_row = if s.sel then s.rows[s.sel] else nil
 	local rows, order = {}, {}
 	-- Subagent rows are spliced right after their parent in the flat backend list.
 	-- They render only while their spawning session is expanded: emit_tree resolves
@@ -203,11 +253,18 @@ local function rebuild(s: any)
 		local function heading(k: string, label: string, count: number?, unit: string)
 			add(k, "header", {label = label, value = if count then tostring(count) .. " " .. unit else nil})
 		end
-		local attention, sig = attention_chats(s)
+		local attention, working, unlisted, sig = attention_chats(s)
 		s.attention_sig = sig
 		if #attention > 0 then
 			heading("h:attention", "需要你", #attention, "会话")
 			for _, chat in attention do add("attn:" .. chat.uid, "session", chat, "attn") end
+		end
+		if s.show_working and (#working > 0 or unlisted > 0) then
+			heading("h:working", "工作中", #working + unlisted, "会话")
+			for _, chat in working do add("work:" .. chat.uid, "session", chat, "working") end
+			if unlisted > 0 then
+				add("work:rest", "note", {label = "另有 " .. tostring(unlisted) .. " 个工作中的 agent 不在面板已载入的会话里"}, "working")
+			end
 		end
 		if #s.pinned > 0 then
 			heading("h:pinned", "已置顶", #s.pinned, "会话")
@@ -242,6 +299,10 @@ local function rebuild(s: any)
 			add("recent:none", "note", {label = if s.recent_filter == "folder" then "此目录还没有会话" else "还没有会话"})
 		end
 		for _, chat in s.recent do add("recent:" .. chat.uid, "session", chat) end
+		if #(s.snoozed or {}) > 0 then
+			heading("h:snoozed", "稍后提醒", #s.snoozed, "会话")
+			if s.show_snoozed then for _, chat in s.snoozed do add("snooze:" .. chat.uid, "session", chat, "snoozed") end end
+		end
 	elseif s.mode == "search" then
 		for _, chat in s.results do add("search:" .. chat.uid, "session", chat) end
 		if s.loaded and #s.results == 0 then
@@ -257,14 +318,33 @@ local function rebuild(s: any)
 	s.rows, s.order = rows, order
 	s.page = math.min(s.page, math.max(0, math.ceil(#order / PAGE) - 1))
 	if s.sel and not rows[s.sel] then
+		-- A chat leaving 需要你 or 工作中 keeps the selection on another row of the same chat.
+		local uid = if old_row and old_row.kind == "session" and (old_row.parent == "attn" or old_row.parent == "working") then old_row.ref.uid else nil
 		s.sel = nil
-		local idx = math.max(1, math.min(old_index or 1, #order))
-		for i = idx, #order do if navigable(rows[order[i]]) then s.sel = order[i]; break end end
-		if not s.sel then for i = idx - 1, 1, -1 do if navigable(rows[order[i]]) then s.sel = order[i]; break end end end
+		if uid then
+			for _, k in order do
+				local r = rows[k]
+				if r.kind == "session" and r.parent ~= "snoozed" and r.ref.uid == uid then s.sel = k; break end
+			end
+		end
+		if not s.sel then
+			local idx = math.max(1, math.min(old_index or 1, #order))
+			for i = idx, #order do if navigable(rows[order[i]]) then s.sel = order[i]; break end end
+			if not s.sel then for i = idx - 1, 1, -1 do if navigable(rows[order[i]]) then s.sel = order[i]; break end end end
+		end
 	end
 	if s.sel and rows[s.sel] then
 		local idx = table.find(order, s.sel) or 1
 		if idx <= s.page * PAGE or idx > (s.page + 1) * PAGE then s.page = math.floor((idx - 1) / PAGE) end
+	end
+	if s.picked then
+		local visible: {[string]: boolean} = {}
+		for _, k in order do
+			local row = rows[k]
+			if row.kind == "session" then visible[row.ref.uid] = true end
+		end
+		for uid in s.picked do if not visible[uid] then s.picked[uid] = nil end end
+		if s.pick_anchor and (not rows[s.pick_anchor] or rows[s.pick_anchor].kind ~= "session") then s.pick_anchor = nil end
 	end
 end
 
@@ -280,6 +360,23 @@ end
 -- Requests -------------------------------------------------------------------------------
 
 local reload: (any) -> ()
+-- Re-armed on every accepted projects snapshot; a token makes an already-fired stale callback inert.
+function triage.arm_snooze(s: any)
+	if s.snooze_timer then pcall(function() s.snooze_timer:cancel() end); s.snooze_timer = nil end
+	s.snooze_seq = (s.snooze_seq or 0) + 1
+	local earliest = nil
+	for _, chat in s.snoozed or {} do
+		if type(chat) == "table" and type(chat.snooze_until_ms) == "number" and (not earliest or chat.snooze_until_ms < earliest) then earliest = chat.snooze_until_ms end
+	end
+	if not earliest then return end
+	local ms = math.max(1000, math.floor(earliest - os.time() * 1000 + 500))
+	local seq = s.snooze_seq
+	s.snooze_timer = tern.timer(ms, function()
+		if not live(s) or s.snooze_seq ~= seq then return end
+		s.snooze_timer = nil
+		reload(s)
+	end)
+end
 local action: (any, string, string?) -> ()
 local end_launch_wait: (any) -> ()
 local follow_preview: (any) -> ()
@@ -337,19 +434,28 @@ end
 -- Readouts: chats the index holds, chats updated today (both from the readout query), agents
 -- running in any session, and agents waiting for input. Tern rolls the digits that change.
 local function stat_update(s: any)
-	local running, waiting = 0, 0
+	local working, waiting = 0, 0
 	for _, e in s.live :: { any } do
-		if type(e.state) == "string" and e.state ~= "exited" then running += 1 end
+		if e.state == "working" then working += 1 end
 		if e.state == "waiting_input" then waiting += 1 end
 	end
-	s.stat_shown = {if s.chat_total == nil then "—" else tostring(s.chat_total), if s.today == nil then "—" else tostring(s.today), tostring(running), tostring(waiting)}
+	s.stat_shown = {if s.chat_total == nil then "—" else tostring(s.chat_total), if s.today == nil then "—" else tostring(s.today), tostring(working), tostring(waiting)}
 end
 local function stat_row(s: any): any
 	local v = s.stat_shown or {"—", "—", "0", "0"}
 	local function cell(label: string, value: string, needs_you: boolean?): any
 		return ui.el("div", {key = label, class = "tp-stat"}, {ui.el("span", {class = "tp-stat-l", text = label}), ui.el("span", {key = "n", class = if needs_you then "tp-stat-n w" else "tp-stat-n", text = value})})
 	end
-	local cells = {cell("会话", v[1]), cell("今日", v[2]), cell("运行中", v[3])}
+	local open = s.show_working == true
+	local work_cell: any = cell("工作中", v[3])
+	if v[3] ~= "0" then
+		work_cell = ui.el("button", {key = "工作中", class = "tp-stat tp-stat-b" .. (open and " on" or ""), title = "展开或收起工作中的会话", attrs = {["aria-expanded"] = if open then "true" else "false"}, actions = {click = "working"}}, {
+			ui.el("span", {class = "tp-stat-l", text = "工作中"}),
+			ui.el("span", {key = "n", class = "tp-stat-n", text = v[3]}),
+			ui.node("icon", {name = "chev"}),
+		})
+	end
+	local cells = {cell("会话", v[1]), cell("今日", v[2]), work_cell}
 	-- The waiting count shows only while an agent waits, so the word, not a colour, carries it.
 	if v[4] ~= "0" then table.insert(cells, cell("等待输入", v[4], true)) end
 	return ui.el("div", {key = "stats", class = "tp-stats"}, cells)
@@ -463,15 +569,48 @@ local function request(s: any, payload: any, cb: (any) -> (), channel: string?, 
 		s.cx:render()
 	end, if key == "launch" or key == "harnesses" then current else nil)
 end
+-- Pinned rows lead in pin order; a pin whose row is hidden or gone matches nothing. The others keep
+-- the manual order once there is one, and rows it does not know yet stay ahead of it.
+local function arrange(s: any, groups: {any}, settings: any): {any}
+	local pin_rank: {[string]: number}, rank: {[string]: number} = {}, {}
+	for i, key in settings.pinned_projects or {} do pin_rank[key] = i end
+	for i, key in settings.project_order or {} do rank[key] = i end
+	local ordered, rest = {}, {}
+	for _, p in groups do
+		local key = project_key(s, p)
+		p._pin = pin_rank[key]
+		p._rank = rank[key] or 0
+		table.insert(if p._pin then ordered else rest, p)
+	end
+	table.sort(ordered, function(a, b) return a._pin < b._pin end)
+	table.sort(rest, function(a, b) return if a._rank ~= b._rank then a._rank < b._rank else a._at < b._at end)
+	return table.move(rest, 1, #rest, #ordered + 1, ordered)
+end
+-- Other tabs' sidebars take saved settings at once: a drag in a stale one would save its old order over this.
+local function share_settings(s: any, settings: any)
+	for other in panels do
+		if not live(other) then panels[other] = nil
+		elseif other ~= s and other.mode == "projects" and other.loaded and not other.busy then
+			other.settings = settings
+			other.projects = arrange(other, other.projects, settings)
+			rebuild(other)
+			-- A pane can outlive its panel instance after a plugin reload; one dead panel must not stop this save.
+			if not pcall(function() other.cx:render() end) then panels[other] = nil end
+		end
+	end
+end
 local function mutate(s: any, payload: any, done: ((any) -> ())?, on_err: ((string) -> ())?)
 	if s.busy then return end
 	local conf, p = s.confirm, s.picker
-	local verb = if payload.op == "delete" then "正在删除…" elseif payload.op == "project-remove" then "正在删除…" elseif payload.op == "source-ignore" then "正在忽略…" elseif payload.op == "source-unignore" then "正在取消忽略…" elseif payload.op == "relocate" then "正在重新关联…" elseif payload.op == "junk-delete" then "正在移到回收站…" elseif payload.assignment then "正在移动…" elseif payload.archived == false then "正在恢复…" else "正在保存…"
+	-- A dragged row has already moved: a banner coming and going would shift the list under the pointer.
+	local verb = if payload.op == "project-order" then nil elseif payload.op == "delete" then "正在删除…" elseif payload.op == "project-remove" then "正在删除…" elseif payload.op == "source-ignore" then "正在忽略…" elseif payload.op == "source-unignore" then "正在取消忽略…" elseif payload.op == "relocate" then "正在重新关联…" elseif payload.op == "junk-delete" then "正在移到回收站…" elseif payload.assignment then "正在移动…" elseif payload.archived == false or payload.op == "root-unhide" then "正在恢复…" else "正在保存…"
 	s.busy = true; s.busy_label = verb
 	if conf then conf.error = nil end
 	if p then p.message = nil; p.busy_label = verb end
 	request(s, payload, function(data)
 		s.busy = false; s.busy_label = nil; s.error = nil
+		if type(data) == "table" and type(data.settings) == "table" then share_settings(s, data.settings) end
+		s.undo = nil
 		if done then done(data) else toast(s, "success", "修改已保存") end
 		reload(s)
 	end, "mutation", function(err)
@@ -679,7 +818,8 @@ reload = function(s: any)
 			s.error = nil; s.loaded = true
 			if s.mode == "search" then s.results = data.sessions or {}; s.total = data.total or 0
 			else
-				s.projects = data.projects or {}; s.pinned = data.pinned or {}; s.settings = data.settings or s.settings; s.ignored_sources = data.ignored_sources or s.ignored_sources; s.hidden_total = data.hidden or 0; s.missing = data.missing or {}
+				s.projects = data.projects or {}; s.pinned = data.pinned or {}; s.marked = data.marked or {}; s.snoozed = data.snoozed or {}; s.settings = data.settings or s.settings; s.ignored_sources = data.ignored_sources or s.ignored_sources; s.hidden_total = data.hidden or 0; s.missing = data.missing or {}
+				triage.arm_snooze(s)
 				-- Only this scope's answer may replace its rows; a stale or mismatched reply is dropped.
 				if s.mode == "projects" and s.recent_pending == key then
 					s.recent = data.recent or {}; s.recent_scope = key; s.recent_error = nil; s.recent_pending = nil
@@ -741,17 +881,8 @@ reload = function(s: any)
 			for _, d in (packed.dirs or {}).projects or {} do
 				if d.missing then table.insert(missing, d) else d._kind = "dir"; table.insert(groups, d) end
 			end
-			-- Pinned rows lead, the newest pin first; a pin whose row is hidden or gone matches nothing.
-			local rank: {[string]: number} = {}
-			for i, key in (base.settings or {}).pinned_projects or {} do rank[key] = i end
-			local ordered, rest = {}, {}
-			for _, p in groups do
-				p._pin = rank[project_key(s, p)]
-				table.insert(if p._pin then ordered else rest, p)
-			end
-			table.sort(ordered, function(a, b) return a._pin < b._pin end)
-			table.move(rest, 1, #rest, #ordered + 1, ordered)
-			accept({projects = ordered, pinned = base.pinned, recent = base.recent, settings = base.settings, ignored_sources = base.ignored_sources, hidden = (packed.dirs or {}).hidden or 0, missing = missing}, packed.err)
+			for i, p in groups do p._at = i end
+			accept({projects = arrange(s, groups, base.settings or {}), pinned = base.pinned, recent = base.recent, marked = base.marked, snoozed = base.snoozed, settings = base.settings, ignored_sources = base.ignored_sources, hidden = (packed.dirs or {}).hidden or 0, missing = missing}, packed.err)
 		end
 		-- One sidebar lists both: pinned rows, then user projects, then directories found in history.
 		-- This folder reuses Search's Worktree scope in the backend.
@@ -800,25 +931,22 @@ local function refresh(s: any, automatic: boolean?)
 	end)
 end
 local LIVE_LABEL: {[string]: string} = {working = "工作中", waiting_input = "等待输入", idle = "空闲", exited = "已退出"}
--- A folded group says which of its chats needs you most, as t3code does: waiting outranks
--- working, which outranks an unread turn. Returns that state ("unread" for an unread turn)
--- and how many of the group's chats are in it.
+-- A folded group says which of its chats needs you most: 等待输入, 失败, 工作中, 已到时间, 未读.
+-- Returns that label, its span tone, and how many of the group's chats are in it.
 -- shortcut: counts only the chats the group lists (at most 25); a live chat older than those is missed.
-local function group_attention(s: any, p: any): (string?, number)
-	if #s.live == 0 then return nil, 0 end
-	local waiting, working, unread = 0, 0, 0
+local function group_attention(s: any, p: any): (string?, string?, number)
+	local order = {"等待输入", "失败", "工作中", "已到时间", "未读"}
+	local counts, tones = {}, {}
 	for _, chat in p.sessions or {} do
 		if type(chat) == "table" then
-			local state, _, seen = live_state(s, chat)
-			if state == "waiting_input" then waiting += 1
-			elseif state == "working" then working += 1
-			elseif seen then unread += 1 end
+			local state, _, unread, is_failed = live_state(s, chat)
+			local label, tone
+			if state == "working" then label, tone = "工作中", "muted" else label, tone = triage.chat_mark(chat, state, unread, is_failed) end
+			if label then counts[label] = (counts[label] or 0) + 1; tones[label] = tone end
 		end
 	end
-	if waiting > 0 then return "waiting_input", waiting end
-	if working > 0 then return "working", working end
-	if unread > 0 then return "unread", unread end
-	return nil, 0
+	for _, label in order do if counts[label] then return label, tones[label], counts[label] end end
+	return nil, nil, 0
 end
 local function group_root(p: any): string
 	if (p._kind or "project") == "project" then return (p.folders or {})[1] or "" end
@@ -951,17 +1079,34 @@ end
 -- Until a followed chat is indexed, the group of the sidebar's folder is selected instead:
 -- a new sidebar, a changed folder and an unlisted chat each ask once (`want_repo`).
 -- shortcut: exact folder match, so New chat still starts in a subfolder or worktree; ask the backend for the folder's group if those must select it too.
+function triage.same_folder(path: any): string
+	return if tern.runtime.os == "windows" then string.lower((string.gsub(tostring(path), "/", "\\"))) else tostring(path)
+end
 select_repo = function(s: any)
 	if not s.want_repo or s.mode ~= "projects" or s.ctx_cwd == "" then return end
-	local function same(path: any): string
-		return if tern.runtime.os == "windows" then string.lower((string.gsub(tostring(path), "/", "\\"))) else tostring(path)
-	end
-	local cwd = same(s.ctx_cwd)
+	local cwd = triage.same_folder(s.ctx_cwd)
 	for _, p in s.projects do
 		for _, root in if (p._kind or "project") == "project" then p.folders or {} else {p.root} do
-			if same(root) == cwd then select_live_row(s, project_key(s, p)); return end
+			if triage.same_folder(root) == cwd then select_live_row(s, project_key(s, p)); return end
 		end
 	end
+end
+
+-- Opening a chat settles what brought it back: a hand-set 未读 and its reminder.
+-- s.clearing tracks uids with a request in flight, since list copies of one chat are separate tables.
+function triage.clear_marks(s: any, chat: any)
+	if chat.unread ~= true and type(chat.snooze_until_ms) ~= "number" then return end
+	s.clearing = s.clearing or {}
+	if s.clearing[chat.uid] then return end
+	s.clearing[chat.uid] = true
+	local was_unread, was_snooze = chat.unread, chat.snooze_until_ms
+	chat.unread = false; chat.snooze_until_ms = nil
+	cli.request({op = "chats-update", uids = {chat.uid}, unread = false, snooze_until_ms = NULL}, function(_, err)
+		s.clearing[chat.uid] = nil
+		if err then chat.unread = was_unread; chat.snooze_until_ms = was_snooze end
+		if not live(s) then return end
+		if err then toast(s, "error", "未能清除标记", fmt.error(err)) else reload(s) end
+	end)
 end
 
 local function resume(s: any, chat: any, command: string?, keep_id: boolean?)
@@ -973,9 +1118,11 @@ local function resume(s: any, chat: any, command: string?, keep_id: boolean?)
 			if not live(s) then return end
 			if result.status ~= 0 then toast(s, "error", "无法恢复会话", if result.stderr ~= "" then result.stderr else result.stdout) end
 		end)
+		if keep_id ~= false then triage.clear_marks(s, chat) end
 		return
 	end
 	if type(cmd) ~= "string" or cmd == "" then return end
+	if keep_id ~= false then triage.clear_marks(s, chat) end
 	local link = "tern-projects-zh://resume?cwd=" .. fmt.pct(chat.cwd or "") .. "&cmd=" .. fmt.pct(cmd) .. "&name=" .. fmt.pct(session_name(s, chat))
 	-- Restore keeps the chat id so the window focuses a running chat; fork omits it.
 	if keep_id ~= false then link ..= "&id=" .. fmt.pct(string.match(chat.uid or "", "^[^:]+:(.+)$") or "") end
@@ -1385,10 +1532,13 @@ local function load_projects(s: any, p: any, prefix: {any})
 		picker.settle(p)
 	end, "choices", function(err) if s.picker == p then p.state = "error"; p.message = fmt.error(err) end end)
 end
-local function move_picker(s: any, chat: any)
-	local current = if chat.assignment and chat.assignment.mode == "project" then tostring(chat.assignment.project_id) else (chat.assignment and chat.assignment.mode or "automatic")
+local function move_picker(s: any, chats: {any})
+	if #chats == 0 then return end
+	local chat = chats[1]
+	local single = #chats == 1
+	local current = if single then (if chat.assignment and chat.assignment.mode == "project" then tostring(chat.assignment.project_id) else (chat.assignment and chat.assignment.mode or "automatic")) else "automatic"
 	local matches = {}
-	if current == "automatic" then
+	if single and current == "automatic" then
 		for _, p in s.projects do
 			for _, session in p.sessions or {} do if session.uid == chat.uid then table.insert(matches, project_name(p)); break end end
 		end
@@ -1397,9 +1547,37 @@ local function move_picker(s: any, chat: any)
 		{id = "automatic", label = "自动", detail = if #matches > 0 then table.concat(matches, " · ") else "按目录匹配", title = if #matches > 0 then "匹配 " .. table.concat(matches, ", ") else "使用会话的原目录", icon = "folder"},
 		{id = "none", label = "无项目", detail = "仅最近", icon = "slash-circle"},
 	}
-	open_picker(s, {kind = "move", title = "移到项目", subtitle = chat.title or chat.uid, icon = "folder-go", noun = "项目", search = true, placeholder = "筛选项目", state = "loading", items = prefix, current = {current}, selected = current, data = {uid = chat.uid},
+	local uids = {}
+	for _, c in chats do table.insert(uids, c.uid) end
+	open_picker(s, {kind = "move", title = "移到项目", subtitle = if single then (chat.title or chat.uid) else tostring(#chats) .. " 个会话", icon = "folder-go", noun = "项目", search = true, placeholder = "筛选项目", state = "loading", items = prefix, current = if single then {current} else {}, selected = if single then current else nil, data = {uids = uids, bulk = not single},
 		actions = {{id = "close", label = "取消", keys = {"esc"}}, {id = "choose", label = "移动", keys = {"enter"}, primary = true}}})
 	load_projects(s, s.picker, prefix)
+end
+function triage.snooze_picker(s: any, chats: {any})
+	if #chats == 0 then return end
+	local uids = {}
+	local any_time, unread_count = false, 0
+	for _, c in chats do
+		table.insert(uids, c.uid)
+		if type(c.snooze_until_ms) == "number" then any_time = true end
+		if c.unread == true then unread_count += 1 end
+	end
+	-- Undo only when one payload restores every chat's prior reminder and unread state.
+	local undo_mode = if any_time then "none" elseif unread_count == #chats then "unread" elseif unread_count == 0 then "clear" else "none"
+	local items = {}
+	for _, t in fmt.reminder_times(os.time()) do
+		-- Narrow sheets have ~60 px for detail: relative labels get clock only, 下周一 gets date only.
+		local clock = fmt.clock(t.at * 1000)
+		local detail = nil
+		if t.label == "1 小时后" or t.label == "3 小时后" then
+			detail = string.sub(clock, -5)
+		elseif t.label == "下周一 09:00" then
+			detail = string.match(clock, "^(%d+月%d+日)")
+		end
+		table.insert(items, {id = tostring(t.at), label = t.label, detail = detail, title = clock, icon = "clock", data = {at = t.at}})
+	end
+	open_picker(s, {kind = "snooze", title = "稍后提醒", subtitle = if #chats == 1 then (chats[1].title or chats[1].uid) else tostring(#chats) .. " 个会话", icon = "clock", noun = "时间", state = "ready", items = items, data = {uids = uids, bulk = #chats > 1, undo = undo_mode},
+		actions = {{id = "close", label = "取消", keys = {"esc"}}, {id = "choose", label = "提醒", keys = {"enter"}, primary = true}}})
 end
 local function filter_picker(s: any)
 	local prefix = {{id = "all", label = "全部项目", detail = "不按项目筛选", icon = "layers"}}
@@ -1489,7 +1667,8 @@ local function load_archived_page(s: any, p: any, offset: number)
 		local items = {}
 		for _, chat in s.archived do
 			local where = fmt.agent_label(chat.agent) .. " · " .. fmt.basename(chat.cwd or "")
-			table.insert(items, {id = chat.uid, label = chat.title or chat.uid, detail = where .. " · " .. fmt.age(chat.updated_ms or 0), title = fmt.agent_label(chat.agent) .. " · " .. fmt.path(chat.cwd or ""), icon = fmt.agent_icon(chat.agent), tone = fmt.agent_tone(chat.agent, s.settings.icon_style)})
+			local remind = if type(chat.snooze_until_ms) == "number" and chat.snooze_until_ms > os.time() * 1000 then " · 稍后提醒：" .. fmt.clock(chat.snooze_until_ms) else ""
+			table.insert(items, {id = chat.uid, label = chat.title or chat.uid, detail = where .. " · " .. fmt.age(chat.updated_ms or 0), title = fmt.agent_label(chat.agent) .. " · " .. fmt.path(chat.cwd or "") .. remind, icon = fmt.agent_icon(chat.agent), tone = fmt.agent_tone(chat.agent, s.settings.icon_style)})
 		end
 		p.items = items; p.total = s.archived_total; p.state = "ready"
 		p.subtitle = if s.archived_total == 0 then "已从列表和搜索中隐藏" else "第 " .. tostring(offset + 1) .. "–" .. tostring(offset + #items) .. " 个，共 " .. tostring(s.archived_total) .. " 个 · 已从列表和搜索中隐藏"
@@ -1671,6 +1850,137 @@ local function new_chat(s: any, key: string?, choose: boolean)
 	start_launch(s, choose)
 end
 
+-- Manual order -------------------------------------------------------------------------------
+
+-- The project row next to `key` in its section: pinned rows and the others sort apart.
+local function project_beside(s: any, key: string?, dir: number): string?
+	local row = s.rows[key or ""]
+	if not row or row.kind ~= "project" then return nil end
+	local i = table.find(s.projects, row.ref)
+	local other = if i then s.projects[i + dir] else nil
+	return if other and (other._pin ~= nil) == (row.ref._pin ~= nil) then project_key(s, other) else nil
+end
+-- Puts one project row before or after another and saves its section's order.
+local function move_project(s: any, key: string, target: string, side: string)
+	local from, to = s.rows[key], s.rows[target]
+	if s.busy or key == target or not from or not to or from.kind ~= "project" or to.kind ~= "project" then return end
+	local pinned = from.ref._pin ~= nil
+	if (to.ref._pin ~= nil) ~= pinned then
+		toast(s, "info", "置顶项目和其他项目分开排序", if pinned then "取消置顶后再拖到下面。" else "置顶后再拖到上面。")
+		return
+	end
+	local list = table.clone(s.projects)
+	local old = table.find(list, from.ref)
+	if not old then return end
+	table.remove(list, old)
+	local at = (table.find(list, to.ref) or #list) + (if side == "after" then 1 else 0)
+	if at == old then return end
+	table.insert(list, at, from.ref)
+	local keys = {}
+	for _, p in list do if (p._pin ~= nil) == pinned then table.insert(keys, project_key(s, p)) end end
+	local first = not pinned and #(s.settings.project_order or {}) == 0
+	-- Show the move now; a snapshot already on its way still has the old order.
+	s.gen += 1
+	s.projects = list
+	rebuild(s)
+	mutate(s, {op = "project-order", keys = keys, pinned = pinned}, function()
+		if first then toast(s, "info", "已改为手动排序", "面板选项里可以恢复自动排序。") end
+	end, function() reload(s) end)
+end
+-- Moves a project row one place, for the keyboard and the menu, and keeps it in view.
+local function step_project(s: any, key: string, dir: number)
+	local target = project_beside(s, key, dir)
+	if not target or s.busy then return end
+	s.sel = key
+	move_project(s, key, target, if dir < 0 then "before" else "after")
+	s.reveal = true
+	tern.timer(50, function() if live(s) then s.reveal = nil; s.cx:render() end end)
+end
+
+-- One notice at a time: the last archive, hide or reminder can be taken back for five seconds.
+function triage.offer_undo(s: any, text: string, payload: any)
+	local notice = {text = text, payload = payload}
+	s.undo = notice
+	tern.timer(5000, function()
+		if not live(s) or s.undo ~= notice then return end
+		s.undo = nil
+		s.cx:render()
+	end)
+end
+function triage.run_undo(s: any)
+	local notice = s.undo
+	if not notice or s.busy then return end
+	s.undo = nil
+	mutate(s, notice.payload, function() toast(s, "success", "已撤销") end, function() if not s.undo then triage.offer_undo(s, notice.text, notice.payload) end end)
+end
+
+-- Multi-select of chats by uid; one chat can sit in several sections.
+function triage.clear_picks(s: any)
+	s.picked = {}
+	s.pick_anchor = nil
+end
+function triage.picked_chats(s: any): {any}
+	local out, seen = {}, {}
+	for _, key in s.order do
+		local row = s.rows[key]
+		if row and row.kind == "session" and s.picked and s.picked[row.ref.uid] and not seen[row.ref.uid] then
+			seen[row.ref.uid] = true
+			table.insert(out, row.ref)
+		end
+	end
+	return out
+end
+function triage.pick(s: any, key: string, mode: string)
+	local row = s.rows[key]
+	if not row then return end
+	s.picked = s.picked or {}
+	if mode == "toggle" and row.kind == "session" then
+		s.picked[row.ref.uid] = not s.picked[row.ref.uid] or nil
+		s.pick_anchor = key
+	elseif mode == "range" then
+		local anchor_idx = s.pick_anchor and table.find(s.order, s.pick_anchor)
+		local anchor_key = s.pick_anchor
+		if not anchor_idx or not s.rows[s.pick_anchor] or s.rows[s.pick_anchor].kind ~= "session" then
+			anchor_key, anchor_idx = nil, nil
+		end
+		if not anchor_idx and s.sel and s.rows[s.sel] and s.rows[s.sel].kind == "session" then
+			anchor_key, anchor_idx = s.sel, table.find(s.order, s.sel)
+		end
+		local end_idx = table.find(s.order, key)
+		if not anchor_idx and row.kind ~= "session" then return end
+		if not anchor_idx or not anchor_key then anchor_key, anchor_idx = key, end_idx end
+		if not anchor_idx or not end_idx then return end
+		s.pick_anchor = anchor_key
+		local next_picked = {}
+		for i = math.min(anchor_idx, end_idx), math.max(anchor_idx, end_idx) do
+			local r = s.rows[s.order[i]]
+			if r and r.kind == "session" then next_picked[r.ref.uid] = true end
+		end
+		s.picked = next_picked
+	end
+	if next(s.picked) ~= nil then close_preview(s) end
+end
+function triage.picks_action(s: any, act: string)
+	s.menu = nil
+	if act == "picks-clear" then triage.clear_picks(s); return end
+	if s.busy then return end
+	local chats = triage.picked_chats(s)
+	if #chats == 0 then return end
+	if #chats > 200 then toast(s, "info", "一次最多处理 200 个会话"); return end
+	if act == "picks-archive" then
+		local uids = {}
+		for _, chat in chats do table.insert(uids, chat.uid) end
+		mutate(s, {op = "chats-update", uids = uids, archived = true}, function()
+			triage.clear_picks(s)
+			triage.offer_undo(s, "已归档 " .. tostring(#uids) .. " 个会话", {op = "chats-update", uids = uids, archived = false})
+		end)
+	elseif act == "picks-move" then
+		move_picker(s, chats)
+	elseif act == "picks-snooze" then
+		triage.snooze_picker(s, chats)
+	end
+end
+
 -- Menus and confirmations -------------------------------------------------------------------
 
 -- One action list per row kind; "-" marks a separator in both the keyboard and the right-click menu.
@@ -1678,9 +1988,19 @@ local function menu_entries(s: any, key: string): {string}
 	local row = s.rows[key]
 	if not row then return {} end
 	if row.kind == "session" then
-		local ids = {"resume", "copy-resume-command", "copy-chat-id", "-", if row.ref.pinned then "unpin" else "pin", "move-to-project…", if row.ref.archived then "restore" else "archive", "-", if s.mode == "search" then "search-options" else "panel-options", "-", "delete-permanently…"}
+		if s.picked and s.picked[row.ref.uid] and next(s.picked, (next(s.picked))) ~= nil then
+			return {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear"}
+		end
+		-- mark-read covers live unread too (it opens the seen route), alongside 失败 / 未读 / 已到时间.
+		local _, _, m_unread, m_failed = live_state(s, row.ref)
+		local has_mark_read = m_unread or m_failed or row.ref.unread == true or triage.is_due(row.ref)
+		local future_reminder = type(row.ref.snooze_until_ms) == "number" and row.ref.snooze_until_ms > os.time() * 1000
+		local ids = {"resume", "copy-resume-command", "copy-chat-id", "-", if row.ref.pinned then "unpin" else "pin", "move-to-project…", if has_mark_read then "mark-read" else "mark-unread", if future_reminder then "unsnooze" else "snooze…", if row.ref.archived then "restore" else "archive", "-", if s.mode == "search" then "search-options" else "panel-options", "-", "delete-permanently…"}
 		if previewable(row.ref) then table.insert(ids, 2, "preview") end
 		if row.subs then table.insert(ids, 4, "toggle-subs") end
+		local copy_at = (table.find(ids, "copy-chat-id") or 3) + 1
+		table.insert(ids, copy_at, "copy-path")
+		if type(row.ref.branch) == "string" and row.ref.branch ~= "" then table.insert(ids, copy_at + 1, "copy-branch") end
 		-- New actions go before the separator so preview and toggle-subs keep their slots.
 		local resume_info = row.ref.resume
 		local restore_cmd = if type(resume_info) == "table" then resume_info.restore_command else nil
@@ -1702,18 +2022,23 @@ local function menu_entries(s: any, key: string): {string}
 		if #pr_list(s, row.ref) > 0 then table.insert(entries, "open-pr…") end
 		table.insert(entries, "-")
 		table.insert(entries, pin)
+		if project_beside(s, key, -1) then table.insert(entries, "move-up") end
+		if project_beside(s, key, 1) then table.insert(entries, "move-down") end
 		if (row.ref._kind or "project") == "project" then
 			table.insert(entries, "edit-project…")
 			table.insert(entries, "remove-project…")
-			table.insert(entries, "-")
-			table.insert(entries, "panel-options")
-			return entries
+		else
+			table.insert(entries, "save-as-project…")
+			-- Chats without a working directory group under an empty root; there is no folder to ignore.
+			if (row.ref.root or "") ~= "" then table.insert(entries, "ignore-source-folder…") end
+			table.insert(entries, "hide-dir")
+			if type(row.ref.junk) == "string" then table.insert(entries, "recycle-dir") end
 		end
-		table.insert(entries, "save-as-project…")
-		-- Chats without a working directory group under an empty root; there is no folder to ignore.
-		if (row.ref.root or "") ~= "" then table.insert(entries, "ignore-source-folder…") end
-		table.insert(entries, "hide-dir")
-		if type(row.ref.junk) == "string" then table.insert(entries, "recycle-dir") end
+		if first_folder(row.ref) then
+			table.insert(entries, "copy-path")
+			local branch = s.git[first_folder(row.ref)] and s.git[first_folder(row.ref)].branch
+			if type(branch) == "string" and branch ~= "" then table.insert(entries, "copy-branch") end
+		end
 		table.insert(entries, "-")
 		table.insert(entries, "panel-options")
 		return entries
@@ -1735,10 +2060,21 @@ local MENU_META: {[string]: any} = {
 	["preview"] = {label = "预览", icon = "eye"},
 	["copy-resume-command"] = {label = "复制恢复命令", icon = "copy", hint = {"ctrl", "y"}},
 	["copy-chat-id"] = {label = "复制会话 ID", icon = "hash"},
+	["copy-path"] = {label = "复制目录路径", icon = "folder"},
+	["copy-branch"] = {label = "复制分支名", icon = "branch"},
 	["toggle-subs"] = {label = "展开/收起子代理", icon = "tree", hint = {"left", "right"}},
 	["pin"] = {label = "置顶", icon = "pin"},
 	["unpin"] = {label = "取消置顶", icon = "pin"},
 	["move-to-project…"] = {label = "移到项目…", icon = "folder-go"},
+	["mark-read"] = {label = "标为已读", icon = "check"},
+	["mark-unread"] = {label = "标为未读", icon = "message"},
+	["snooze…"] = {label = "稍后提醒…", icon = "clock"},
+	["unsnooze"] = {label = "取消稍后提醒", icon = "clock"},
+	["show-snoozed"] = {label = "显示稍后提醒的会话", icon = "clock"},
+	["hide-snoozed"] = {label = "收起稍后提醒的会话", icon = "clock"},
+	["picks-snooze"] = {label = "所选会话稍后提醒…", icon = "clock"},
+	["show-working"] = {label = "显示工作中的会话", icon = "play"},
+	["hide-working"] = {label = "收起工作中的会话", icon = "play"},
 	["archive"] = {label = "归档", icon = "inbox"},
 	["restore"] = {label = "恢复", icon = "undo"},
 	["delete-permanently…"] = {label = "永久删除…", icon = "trash", tone = "error"},
@@ -1749,6 +2085,9 @@ local MENU_META: {[string]: any} = {
 	["open-pr…"] = {label = "打开拉取请求…", icon = "branch"},
 	["pin-project"] = {label = "置顶项目", icon = "pin"},
 	["unpin-project"] = {label = "取消置顶", icon = "pin"},
+	["move-up"] = {label = "上移", icon = "arrow-up", hint = {"alt", "up"}},
+	["move-down"] = {label = "下移", icon = "arrow-down", hint = {"alt", "down"}},
+	["auto-order"] = {label = "恢复自动排序", icon = "clock"},
 	["edit-project…"] = {label = "编辑项目…", icon = "sliders"},
 	["remove-project…"] = {label = "删除项目…", icon = "trash", tone = "error"},
 	["save-as-project…"] = {label = "保存为项目…", icon = "folder-plus"},
@@ -1766,6 +2105,9 @@ local MENU_META: {[string]: any} = {
 	["sort=relevance"] = {label = "排序：相关度", icon = "sparkle"},
 	["recent=folder"] = {label = "最近：此目录", icon = "folder"},
 	["recent=all"] = {label = "最近：全部会话", icon = "layers"},
+	["picks-archive"] = {label = "归档所选会话", icon = "inbox"},
+	["picks-move"] = {label = "移动所选会话…", icon = "folder-go"},
+	["picks-clear"] = {label = "取消选择", icon = "x", hint = {"esc"}},
 }
 -- The right-click menu Tern draws natively. A bare id would be labelled from itself in English
 -- ("copy-chat-id" → "Copy chat id"), so every row carries the keyboard menu's Chinese label.
@@ -1785,6 +2127,18 @@ local function open_menu(s: any, key: string?)
 	cancel_flow(s)
 	if not key or not s.rows[key] or (s.rows[key].kind ~= "session" and s.rows[key].kind ~= "project") then
 		local ids = if s.mode == "search" then {"scope=workspace", "scope=repository", "scope=all", "-", "filter", "filter-project=all", "-", "sort=updated", "sort=relevance"} else {"new-chat", "new-chat-with…", "create", "-", "recent=folder", "recent=all", "-", "refresh"}
+		local refresh_at = table.find(ids, "refresh")
+		if s.mode ~= "search" and refresh_at then
+			if #(s.settings.project_order or {}) > 0 then table.insert(ids, refresh_at, "auto-order"); refresh_at += 1 end
+			if s.show_working then
+				table.insert(ids, refresh_at, "hide-working")
+				refresh_at += 1
+			elseif s.stat_shown and s.stat_shown[3] ~= "0" then
+				table.insert(ids, refresh_at, "show-working")
+				refresh_at += 1
+			end
+			if #(s.snoozed or {}) > 0 then table.insert(ids, refresh_at, if s.show_snoozed then "hide-snoozed" else "show-snoozed") end
+		end
 		s.menu = {ids = ids, selected = ids[1], title = if s.mode == "search" then "搜索选项" else "项目"}
 		return
 	end
@@ -1952,6 +2306,7 @@ local function find_chat(s: any, key: string): any
 end
 local function enter_search(s: any)
 	cancel_flow(s)
+	triage.clear_picks(s)
 	if s.mode == "workspaces" then workspaces.leave(s) end
 	s.mode = "search"; s.page = 0; s.offset = 0; s.sel = nil; s.loaded = false
 	rebuild(s); reload(s)
@@ -1991,6 +2346,67 @@ local function activate(s: any, key: string?)
 	end
 	request_prs(s)
 end
+
+-- Row keys of the first nine distinct root chats on the current page, in display order.
+function triage.jump_keys(s: any): {string}
+	local keys, seen = {}, {}
+	local last = math.min(#s.order, (s.page + 1) * PAGE)
+	for i = s.page * PAGE + 1, last do
+		local key = s.order[i]
+		local row = s.rows[key]
+		if row and row.kind == "session" and row.parent ~= "snoozed" and (row.depth or 0) == 0 and not seen[row.ref.uid] then
+			seen[row.ref.uid] = true
+			table.insert(keys, key)
+			if #keys == 9 then break end
+		end
+	end
+	return keys
+end
+
+-- Validate dropped folders on the backend, then select an existing project or open the editor once.
+function triage.drop_folders(s: any, text: string): boolean
+	local paths = input.dropped_paths(text)
+	if #paths == 0 then return false end
+	s.drop_seq = (s.drop_seq or 0) + 1
+	local seq, mode, flow = s.drop_seq, s.mode, s.flow or 0
+	local folders: {string?} = table.create(#paths, nil)
+	local remaining, saw_dialog = #paths, false
+	local function finish()
+		if not live(s) or s.drop_seq ~= seq or s.mode ~= mode or (s.flow or 0) ~= flow or saw_dialog then return end
+		if s.confirm or s.picker or s.menu or s.editor then return end
+		local list = {}
+		for _, path in folders do if path then table.insert(list, path) end end
+		if #list == 0 then toast(s, "info", "只能用文件夹新建项目"); s.cx:render(); return end
+		if #list == 1 then
+			local wanted = triage.same_folder(list[1])
+			for _, p in s.projects do
+				if (p._kind or "project") == "project" then
+					for _, root in p.folders or {} do
+						if triage.same_folder(root) == wanted then
+							local key = project_key(s, p)
+							s.sel = key
+							local idx = table.find(s.order, key)
+							if idx then s.page = math.floor((idx - 1) / PAGE) end
+							toast(s, "info", "已有项目包含这个目录")
+							request_prs(s); s.cx:render(); return
+						end
+					end
+				end
+			end
+		end
+		open_editor(s, {name = fmt.basename(list[1]), folders = list})
+	end
+	for i, path in paths do
+		cli.request({op = "folders", path = path, cwd = s.ctx_cwd, offset = 0, limit = 1}, function(data, err)
+			if s.confirm or s.picker or s.menu then saw_dialog = true end
+			if err == nil and type(data) == "table" and type(data.path) == "string" then folders[i] = data.path end
+			remaining -= 1
+			if remaining == 0 then finish() end
+		end)
+	end
+	return true
+end
+
 -- Keymaps live in the window, not the host. Refresh only while Settings is
 -- open; responses are read-only and identical snapshots do not redraw.
 local function watch_shortcuts(s: any)
@@ -2012,6 +2428,7 @@ local function change_mode(s: any, mode: string)
 		return
 	end
 	cancel_flow(s)
+	triage.clear_picks(s)
 	if s.mode == "workspaces" then workspaces.leave(s) end
 	s.mode = mode; s.page = 0; s.settings_focus = nil
 	if mode == "settings" then watch_shortcuts(s) end
@@ -2026,7 +2443,7 @@ end
 
 -- Actions ------------------------------------------------------------------------------------
 
-local SETTINGS = {"default", "icons", "ascii", "archived", "hidden", "missing", "ignored", "refresh", "prs", "shortcut-projects", "shortcut-search", "shortcut-settings", "keyboard", "keyconfig"}
+local SETTINGS = {"default", "sort", "icons", "ascii", "archived", "hidden", "missing", "ignored", "refresh", "prs", "shortcut-projects", "shortcut-search", "shortcut-settings", "shortcut-recent", "keyboard", "keyconfig"}
 local function hide_busy(s: any)
 	cancel_flow(s)
 	s.editor = nil; s.archived_picker = nil
@@ -2069,9 +2486,31 @@ local function picker_action(s: any, act: string?)
 			if table.find(p.current, it.id) then cancel_flow(s); return end
 			local assignment = if it.id == "automatic" or it.id == "none" then {mode = it.id} else {mode = "project", project_id = it.id}
 			local label = it.label
-			mutate(s, {op = "chat-update", uid = p.data.uid, assignment = assignment}, function()
+			local uids = p.data.uids
+			local bulk = p.data.bulk == true
+			mutate(s, {op = "chats-update", uids = uids, assignment = assignment}, function()
 				s.picker = nil
+				if bulk then triage.clear_picks(s) end
 				toast(s, "success", if it.id == "automatic" then "项目已设为自动" elseif it.id == "none" then "已从项目移除" else "已移到 " .. label)
+			end)
+		end
+	elseif p.kind == "snooze" then
+		if act == "choose" and it and p.state == "ready" then
+			local at = it.data.at
+			local uids = p.data.uids
+			local bulk = p.data.bulk == true
+			local undo_mode = p.data.undo
+			mutate(s, {op = "chats-update", uids = uids, snooze_until_ms = at * 1000}, function()
+				s.picker = nil
+				if bulk then triage.clear_picks(s) end
+				local text = "已设为" .. fmt.clock(at * 1000) .. "提醒"
+				if undo_mode == "clear" then
+					triage.offer_undo(s, text, {op = "chats-update", uids = uids, snooze_until_ms = NULL})
+				elseif undo_mode == "unread" then
+					triage.offer_undo(s, text, {op = "chats-update", uids = uids, unread = true, snooze_until_ms = NULL})
+				else
+					toast(s, "success", text)
+				end
 			end)
 		end
 	elseif p.kind == "relink" then
@@ -2192,7 +2631,7 @@ local function confirm_action(s: any, id: string)
 		end
 	elseif id == "archive-instead" then
 		local chat = conf.chat
-		if chat then mutate(s, {op = "chat-update", uid = chat.uid, archived = true}, function() s.confirm = nil; toast(s, "success", "已归档", "可在「设置 → 已归档会话」中恢复。") end) end
+		if chat then mutate(s, {op = "chat-update", uid = chat.uid, archived = true}, function() s.confirm = nil; triage.offer_undo(s, "已归档「" .. (chat.title or chat.uid) .. "」", {op = "chats-update", uids = {chat.uid}, archived = false}) end) end
 	end
 end
 local function chat_action(s: any, act: string, chat: any)
@@ -2217,16 +2656,40 @@ local function chat_action(s: any, act: string, chat: any)
 		copy(s, cmd, "恢复命令")
 		if cmd ~= "" then mark_copied(s, chat) end
 	elseif act == "copy-chat-id" then copy(s, chat.id or chat.uid, "会话 ID")
+	elseif act == "copy-path" then
+		local cwd = if type(chat.cwd) == "string" and chat.cwd ~= "" then chat.cwd else (chat.project_root or "")
+		copy(s, cwd, "目录路径")
+	elseif act == "copy-branch" then copy(s, chat.branch or "", "分支名")
 	elseif act == "pin" or act == "unpin" then
 		mutate(s, {op = "chat-update", uid = chat.uid, pinned = act == "pin"}, function() toast(s, "success", if act == "pin" then "已置顶" else "已取消置顶") end)
 	elseif act == "archive" or act == "restore" then
 		mutate(s, {op = "chat-update", uid = chat.uid, archived = act == "archive"}, function()
-			if act == "archive" then toast(s, "success", "已归档", "可在「设置 → 已归档会话」中恢复。") else toast(s, "success", "已恢复") end
+			if act == "archive" then triage.offer_undo(s, "已归档「" .. (chat.title or chat.uid) .. "」", {op = "chats-update", uids = {chat.uid}, archived = false}) else toast(s, "success", "已恢复") end
 		end)
-	elseif act == "move-to-project…" then move_picker(s, chat)
+	elseif act == "move-to-project…" then move_picker(s, {chat})
+	elseif act == "snooze…" then triage.snooze_picker(s, {chat})
+	elseif act == "unsnooze" then
+		mutate(s, {op = "chats-update", uids = {chat.uid}, snooze_until_ms = NULL}, function() toast(s, "success", "已取消稍后提醒") end)
+	elseif act == "mark-unread" then
+		mutate(s, {op = "chats-update", uids = {chat.uid}, unread = true}, function() toast(s, "success", "已标为未读") end)
+	elseif act == "mark-read" then
+		local _, _, unread = live_state(s, chat)
+		local stored = chat.unread == true or triage.is_due(chat)
+		if unread then
+			local id = string.match(chat.uid or "", "^[^:]+:(.+)$") or ""
+			if id ~= "" then s.cx:open("tern-projects-zh://seen?id=" .. fmt.pct(id)) end
+			if stored then
+				mutate(s, {op = "chats-update", uids = {chat.uid}, unread = false, snooze_until_ms = NULL}, function() toast(s, "success", "已标为已读") end)
+			else
+				toast(s, "success", "已标为已读")
+			end
+		else
+			mutate(s, {op = "chats-update", uids = {chat.uid}, unread = false, snooze_until_ms = NULL}, function() toast(s, "success", "已标为已读") end)
+		end
 	elseif act == "delete-permanently…" then confirm_delete(s, chat) end
 end
 local function row_action(s: any, act: string, key: string)
+	if string.sub(act, 1, 6) == "picks-" then triage.picks_action(s, act); return end
 	if act == "search-options" or act == "panel-options" then open_menu(s, ""); return end
 	local row = s.rows[key]
 	if not row then return end
@@ -2241,10 +2704,13 @@ local function row_action(s: any, act: string, key: string)
 	elseif act == "pin-project" or act == "unpin-project" then
 		local on = act == "pin-project"
 		mutate(s, {op = "project-pin", key = key, pinned = on}, function() toast(s, "success", (if on then "已置顶 " else "已取消置顶 ") .. project_name(p)) end)
+	elseif act == "move-up" or act == "move-down" then step_project(s, key, if act == "move-up" then -1 else 1)
 	elseif act == "save-as-project…" then open_editor(s, {name = project_name(p), folders = {p.root}})
 	elseif act == "ignore-source-folder…" and (p._kind or "project") ~= "project" and (p.root or "") ~= "" then confirm_ignore(s, p)
 	elseif act == "remove-project…" then confirm_remove(s, p)
-	elseif act == "hide-dir" then mutate(s, {op = "root-hide", root = p.root}, function() toast(s, "success", "已隐藏 " .. project_name(p), "设置里可恢复。") end)
+	elseif act == "copy-path" then copy(s, first_folder(p) or p.root or "", "目录路径")
+	elseif act == "copy-branch" then copy(s, (s.git[first_folder(p) or ""] and s.git[first_folder(p) or ""].branch) or "", "分支名")
+	elseif act == "hide-dir" then mutate(s, {op = "root-hide", root = p.root}, function() triage.offer_undo(s, "已隐藏「" .. project_name(p) .. "」", {op = "root-unhide", root = p.root}) end)
 	elseif act == "recycle-dir" and (p._kind or "project") ~= "project" and type(p.junk) == "string" then confirm_recycle(s, p) end
 end
 action = function(s: any, act: string, value: string?)
@@ -2260,11 +2726,12 @@ action = function(s: any, act: string, value: string?)
 		s.settings_focus = act
 		s.cx:open("tern-projects-zh://" .. act .. "?")
 		return
-	elseif act == "shortcut-copy" and (value == "projects" or value == "search" or value == "settings") then
+	elseif act == "shortcut-copy" and (value == "projects" or value == "search" or value == "settings" or value == "recent") then
 		s.settings_focus = "shortcut-" .. value
 		copy(s, "plugin.tern-projects-zh." .. value, "快捷键动作 ID")
 		return
 	end
+	if string.sub(act, 1, 6) == "picks-" then triage.picks_action(s, act); return end
 	if s.busy then return end
 	if act == "relink" then
 		s.settings_focus = "missing"
@@ -2291,6 +2758,26 @@ action = function(s: any, act: string, value: string?)
 		-- Folds every project; each chat's own subagent fold is kept for when its project reopens.
 		for _, p in s.projects do s.expanded[project_key(s, p)] = nil end
 		persist_expanded(s); rebuild(s)
+	elseif act == "working" or act == "show-working" or act == "hide-working" then
+		local opening = if act == "show-working" then true elseif act == "hide-working" then false else not s.show_working
+		s.show_working = opening
+		pcall(tern.kv.set, "tpzh-show-working", opening)
+		rebuild(s)
+		s.page = 0
+		s.menu = nil
+		if opening then
+			for _, k in s.order do if string.sub(k, 1, 5) == "work:" and s.rows[k].kind == "session" then s.sel = k; break end end
+			local idx = s.sel and table.find(s.order, s.sel)
+			if idx then s.page = math.floor((idx - 1) / PAGE) end
+		end
+	elseif act == "snoozed" or act == "show-snoozed" or act == "hide-snoozed" then
+		local opening = if act == "show-snoozed" then true elseif act == "hide-snoozed" then false else not s.show_snoozed
+		s.show_snoozed = opening
+		pcall(tern.kv.set, "tpzh-show-snoozed", opening)
+		s.menu = nil
+		rebuild(s)
+	elseif act == "auto-order" then
+		mutate(s, {op = "project-order", keys = tern.json.array({}), pinned = false}, function() toast(s, "success", "已恢复自动排序") end)
 	elseif act == "reload" then reload(s)
 	elseif act == "search-options" or act == "panel-options" then open_menu(s, "")
 	elseif act == "scope" then s.scope = value; s.search_cwd = nil; s.offset = 0; s.page = 0; reload(s)
@@ -2338,6 +2825,16 @@ action = function(s: any, act: string, value: string?)
 			if not ok then toast(s, "error", "无法保存设置", tostring(err)) end
 			if on then fig_wake(s) end
 		end
+	elseif act == "project-sort" then
+		s.settings_focus = "sort"
+		local previous = if s.settings.project_sort == "created" then "created" else "updated"
+		local sort = if value == "updated" or value == "created" then value else (if previous == "created" then "updated" else "created")
+		if sort ~= previous then
+			s.settings.project_sort = sort
+			mutate(s, {op = "settings-update", project_sort = sort}, nil, function() s.settings.project_sort = previous end)
+		end
+	elseif act == "undo" then
+		triage.run_undo(s)
 	elseif act == "pr-status" then
 		s.settings_focus = "prs"
 		local previous = s.settings.pr_status ~= false
@@ -2351,7 +2848,7 @@ action = function(s: any, act: string, value: string?)
 	elseif act == "unhide-roots" then s.settings_focus = "hidden"; mutate(s, {op = "roots-unhide"}, function() toast(s, "success", "已恢复手动隐藏的目录") end)
 	elseif act == "archived" then s.settings_focus = "archived"; archived_picker(s)
 	elseif act == "ignored" then s.settings_focus = "ignored"; ignored_picker(s)
-	elseif act == "resume" or act == "preview" or act == "restore-run" or act == "fork" or act == "rename" or act == "ask" or act == "interrupt" or act == "copy-resume-command" or act == "copy-chat-id" then
+	elseif act == "resume" or act == "preview" or act == "restore-run" or act == "fork" or act == "rename" or act == "ask" or act == "interrupt" or act == "copy-resume-command" or act == "copy-chat-id" or act == "mark-read" or act == "mark-unread" or act == "snooze…" or act == "unsnooze" then
 		-- Native menus name the clicked row; the dock and shortcuts act on the selection.
 		local key = if value then fmt.unpct(value) else (s.sel or "")
 		-- A preview follows the selection, so previewing a clicked row selects it.
@@ -2402,6 +2899,7 @@ local function settings_key(s: any, k: Key): boolean
 	if f == "icons" and (name == "left" or name == "right") then action(s, "icon-style", if name == "left" then "color" else "monochrome"); return true end
 	if f == "ascii" and (name == "left" or name == "right") then action(s, "ascii-anim", if name == "left" then "on" else "off"); return true end
 	if f == "prs" and (name == "left" or name == "right") then action(s, "pr-status", if name == "left" then "on" else "off"); return true end
+	if f == "sort" and (name == "left" or name == "right") then action(s, "project-sort", if name == "left" then "updated" else "created"); return true end
 	if (name == "enter" or name == "space") and f then
 		if f == "default" then action(s, "default-picker", nil)
 		elseif f == "icons" then action(s, "icon-style", nil)
@@ -2412,6 +2910,7 @@ local function settings_key(s: any, k: Key): boolean
 		elseif f == "ignored" then action(s, "ignored", nil)
 		elseif f == "refresh" then refresh(s)
 		elseif f == "prs" then action(s, "pr-status", nil)
+		elseif f == "sort" then action(s, "project-sort", nil)
 		elseif f == "keyboard" or f == "keyconfig" then action(s, f, nil)
 		elseif string.sub(f, 1, 9) == "shortcut-" then action(s, "shortcut-copy", string.sub(f, 10)) end
 		return true
@@ -2515,6 +3014,10 @@ end
 local function list_view(s: any): any
 	local items = {}
 	local rendered: {[string]: boolean} = {}
+	local jump_at: {[string]: number} = {}
+	if s.mode == "projects" then
+		for n, k in triage.jump_keys(s) do jump_at[k] = n end
+	end
 	local first, last = s.page * PAGE + 1, math.min(#s.order, (s.page + 1) * PAGE)
 	for i = first, last do
 		local key = s.order[i]
@@ -2548,11 +3051,15 @@ local function list_view(s: any): any
 				table.insert(items, c.header(key, r.label, r.value, ui.el("div", {class = "tp-sec-a"}, acts)))
 			elseif key == "h:recent" then
 				table.insert(items, c.header(key, r.label, r.value, recent_filter_seg(s)))
+			elseif key == "h:snoozed" then
+				local tb = c.icon_button("chev", "snoozed", if s.show_snoozed then "收起" else "展开", {variant = "ghost", size = "xs", key = "snoozed-toggle", pressed = s.show_snoozed, expanded = s.show_snoozed == true})
+				table.insert(items, c.header(key, r.label, r.value, tb))
 			else
 				table.insert(items, c.header(key, r.label, r.value))
 			end
 		else
 			local props: any = {key = key, motionKey = key}
+			local kids: {any}? = nil
 			local child = row.parent ~= nil
 			if row.kind == "session" then
 				local sub = (row.depth or 0) > 0
@@ -2573,17 +3080,23 @@ local function list_view(s: any): any
 				-- A chat waiting for input, or whose turn ended unseen, says so in words beside its age,
 				-- so the state never rests on the LED's colour or blink alone (reduced motion stops the blink).
 				local snippet = s.mode == "search" and s.query.text ~= "" and type(r.snippet) == "string" and r.snippet ~= ""
-				local state, here, unread = nil, false, false
-				if not snippet then state, here, unread = live_state(s, r) end
-				-- A waiting prompt outranks an unread turn: it is the one that needs an answer.
-				local mark = if state == "waiting_input" then LIVE_LABEL["waiting_input"] elseif unread then "未读" else nil
-				local value: any = fmt.age(r.updated_ms or 0)
-				if r.pinned or row.subs or mark then
+				local state, here, unread, is_failed = nil, false, false, false
+				if not snippet then state, here, unread, is_failed = live_state(s, r) end
+				local mark, mark_tone = triage.chat_mark(r, state, unread, is_failed)
+				local jump_n = jump_at[key]
+				local age_text = fmt.age(r.updated_ms or 0)
+				if row.parent == "snoozed" and type(r.snooze_until_ms) == "number" then
+					local clock = fmt.clock(r.snooze_until_ms)
+					age_text = string.match(clock, "^今天 (%d+:%d+)$") or string.match(clock, "^(明天 %d+:%d+)$") or string.match(clock, "^(%d+月%d+日)") or clock
+				end
+				local value: any = age_text
+				if r.pinned or row.subs or mark or jump_n then
 					value = {}
-					if mark then table.insert(value, ui.span(mark .. " ", if state == "waiting_input" then "warning" else "accent")) end
+					if jump_n then table.insert(value, ui.span(tostring(jump_n), "key")) end
+					if mark then table.insert(value, ui.span(mark .. " ", mark_tone)) end
 					if row.subs then table.insert(value, ui.span("子代理 " .. tostring(row.subs) .. "\u{2003}", "muted")) end
 					if r.pinned then table.insert(value, ui.span("\u{f08d} ", "icon")) end
-					table.insert(value, ui.span(fmt.age(r.updated_ms or 0), "muted"))
+					table.insert(value, ui.span(age_text, "muted"))
 				end
 				props.value = value
 				props.title = fmt.agent_label(r.agent or "") .. (if sub then " · 子代理会话" else "") .. " · " .. fmt.path(r.cwd or "") .. (if r.pinned then " · 已置顶" else "")
@@ -2609,12 +3122,20 @@ local function list_view(s: any): any
 				else
 					props.role = base
 				end
+				if is_failed then props.title ..= " · 失败：这一轮出错后还没看过" end
+				if r.unread == true then props.title ..= " · 已标为未读" end
+				if triage.is_due(r) then props.title ..= " · 提醒时间已到" elseif type(r.snooze_until_ms) == "number" and r.snooze_until_ms > os.time() * 1000 then props.title ..= " · 稍后提醒：" .. fmt.clock(r.snooze_until_ms) end
+				if s.picked and s.picked[r.uid] then
+					props.icon = "check"
+					props.title = props.title .. " · 已选择"
+				end
 				props.actions = {menu = native_menu(s, key)}
-				-- A parent row's single click folds or reveals its subagent rows;
-				-- double-click still resumes the chat itself.
+				-- A parent row's plain click folds or reveals its subagent rows; ctrl/shift pick it.
 				if row.subs then
 					props.actions.click = "subtoggle=" .. fmt.pct(key)
 					props.actions.dblclick = "activate=" .. fmt.pct(key)
+				else
+					props.actions.click = "row=" .. fmt.pct(key)
 				end
 			elseif row.kind == "project" then
 				local open = s.expanded[key] == true
@@ -2637,11 +3158,8 @@ local function list_view(s: any): any
 				local mark_tone: string? = nil
 				local mark_n = 0
 				if not open then
-					local mark: string? = nil
-					mark, mark_n = group_attention(s, r)
-					if mark then
-						mark_label = if mark == "unread" then "未读" else LIVE_LABEL[mark]
-						mark_tone = if mark == "waiting_input" then "warning" elseif mark == "unread" then "accent" else "muted"
+					mark_label, mark_tone, mark_n = group_attention(s, r)
+					if mark_label then
 						props.title ..= "\n" .. mark_label .. "：" .. tostring(mark_n) .. " 个会话"
 					end
 				end
@@ -2661,6 +3179,17 @@ local function list_view(s: any): any
 					end
 					props.value = spans
 				end
+				-- The name is the grip: Tern lifts it and marks the gap it would land in. The row's own button
+				-- starts a chat here, folded or not; a row without a folder has nowhere to start one.
+				local name: {any} = {ui.el("span", {class = "tp-name-t", text = props.label})}
+				if root then
+					local tip = "在「" .. props.label .. "」中新建会话"
+					if s.sel == key then tip ..= if tern.runtime.os == "macos" then "（⌘N）" else "（Ctrl+N）" end
+					table.insert(name, c.icon_button("plus", "new-chat=" .. fmt.pct(key), tip, {variant = "ghost", size = "xs", key = "new", class = "tp-row-new", disabled = s.launch_pending}))
+				end
+				kids = {ui.el("div", {key = "name" .. tostring(s.drops), class = "tp-name"}, name)}
+				props.drag = "project-drag"
+				props.drop = "project-drop"
 			elseif row.kind == "more" then
 				props.icon = "chev"; props.label = "再显示 " .. tostring(r.count) .. " 个"; props.role = "tern-projects.more"
 				props.actions = {click = "activate=" .. fmt.pct(key)}
@@ -2676,12 +3205,12 @@ local function list_view(s: any): any
 			elseif row.kind == "note" then
 				props.label = r.label; props.disabled = true; props.role = if child then "tern-projects.child-note" else "tern-projects.note"
 			end
-			table.insert(items, ui.node("item", props))
+			table.insert(items, ui.node("item", props, kids))
 		end
 	end
 	local sel_row = s.rows[s.sel or ""]
 	-- `reveal` drops the selection for one frame: the list scrolls a row into view only when `selected` changes.
-	local selected = if sel_row and sel_row.kind ~= "cardbtn" and not (s.preview and s.preview.reveal) then "main.rows." .. s.sel else nil
+	local selected = if sel_row and sel_row.kind ~= "cardbtn" and not s.reveal and not (s.preview and s.preview.reveal) then "main.rows." .. s.sel else nil
 	local empty = if not s.loaded then {ui.span(if s.mode == "search" then "正在搜索…" else "正在加载会话…", "muted")} else nil
 	-- Rows that arrive fade in, rows pushed aside glide, rows that leave fade out: Tern tracks them by `motionKey`.
 	return ui.node("list", {key = "rows", role = "tern-projects.rows", max = 1, selected = selected, empty = empty, transition = "layout", transitionMs = 220}, items)
@@ -2735,7 +3264,7 @@ local function settings_view(s: any): any
 	for _, g in missing do missing_chats += tonumber(g.count) or 0 end
 	local mod = if tern.runtime.os == "macos" then "cmd" else "ctrl"
 	local global_keys = {}
-	for _, sc in {{"projects", "打开项目"}, {"search", "全局搜索"}, {"settings", "项目设置"}} do
+	for _, sc in {{"projects", "打开项目"}, {"search", "全局搜索"}, {"settings", "项目设置"}, {"recent", "最近的会话"}} do
 		table.insert(global_keys, ui.el("div", {key = sc[1], class = "tp-kbd-row"}, {
 			ui.el("span", {text = sc[2]}),
 			ui.el("div", {class = "tp-shortcut-controls"}, {
@@ -2751,8 +3280,12 @@ local function settings_view(s: any): any
 		{"反向切换视图", {"shift", "tab"}},
 		{"移动选择", {"up", "down"}},
 		{"移动 10 行 / 跨结果页", {"page_up", "page_down"}},
+		{"上移或下移项目", {"alt", "up", "down"}},
 		{"展开或收起项目 / 子代理会话", {"left", "right"}},
 		{"恢复会话 / 展开项目", {"enter"}},
+		{"打开编号 1–9 的会话", {"1", "9"}},
+		{"选中或取消选中会话", {"x"}},
+		{"扩大选择范围", {"shift", "up", "down"}},
 		{"预览会话（项目页）", {"space"}},
 		{"操作 / 搜索或面板选项", {"shift", "f10"}},
 		{"新会话", {mod, "n"}},
@@ -2770,6 +3303,11 @@ local function settings_view(s: any): any
 		ui.el("div", {class = "tp-card"}, {
 			setting_row("default", f == "default", "默认工具", "新会话启动时使用。",
 				c.button(harness, "default-picker", {size = "sm", trailing = "chev", icon = if type(default) == "string" then fmt.agent_icon(default) else nil, focused = f == "default"})),
+		}),
+		ui.el("div", {class = "tp-sec-t", text = "项目列表"}),
+		ui.el("div", {class = "tp-card"}, {
+			setting_row("sort", f == "sort", "自动排序", if #(s.settings.project_order or {}) > 0 then "已手动排序。在面板选项里恢复自动排序后生效。" else "没有手动拖动时，项目按这个顺序排列。",
+				c.seg({{id = "updated", label = "最近消息"}, {id = "created", label = "创建时间"}}, if s.settings.project_sort == "created" then "created" else "updated", "project-sort", {size = "sm", focused = if f == "sort" then (if s.settings.project_sort == "created" then "created" else "updated") else nil})),
 		}),
 		ui.el("div", {class = "tp-sec-t", text = "外观"}),
 		ui.el("div", {class = "tp-card"}, {
@@ -2907,6 +3445,18 @@ local function heat_fig(s: any, r: any): any?
 end
 local USAGE_NOTE = "按标价估算，不是账单"
 local function dock_view(s: any): any?
+	local picked = triage.picked_chats(s)
+	if #picked > 0 then
+		return ui.col({ui.el("div", {key = "inspector", class = "tp-dock"}, {ui.el("div", {key = "picks", class = "tp-dock-in"}, {
+			ui.el("div", {class = "tp-dock-h"}, {ui.node("icon", {name = "check"}), ui.node("text", {text = "已选 " .. tostring(#picked) .. " 个会话", role = "tern-projects.dock-title"})}),
+			ui.el("div", {class = "tp-dock-a"}, {
+				c.button("归档", "picks-archive", {variant = "primary", size = "sm", icon = "inbox"}),
+				c.button("移到项目…", "picks-move", {size = "sm", icon = "folder-go"}),
+				c.button("稍后提醒…", "picks-snooze", {size = "sm", icon = "clock"}),
+				c.button("取消选择", "picks-clear", {size = "sm", icon = "x", title = "取消选择（Esc）"}),
+			}),
+		})})})
+	end
 	local row = s.rows[s.sel or ""]
 	if not row or (row.kind ~= "session" and row.kind ~= "project") then return nil end
 	local r = row.ref
@@ -3085,7 +3635,7 @@ local panel: BlockDef<any> = {
 			if type(saved) == "table" and (saved.recents == "all" or saved.recents == "folder") then return saved.recents end
 			return stored_filter() or "folder"
 		end
-		local s: any = {cx = cx, mode = args and args[1] or "projects", ctx_cwd = carried_cwd or (args and args[2] or ""), want_repo = true, view = "mine", recent_filter = initial_filter(), recent_scope = nil, recent_pending = nil, recent_error = nil, projects = {}, pinned = {}, recent = {}, expanded = {}, more = {}, settings = {icon_style = "color"}, query = tf.new(""), query_all = false, scope = "all", sort = "updated", results = {}, total = 0, offset = 0, page = 0, rows = {}, order = {}, gen = 0, tokens = {}, alive = true, busy = false, indexing = false, loaded = false, archived = {}, live = {}, launch_pending = false, launch_slow = false, launch_wait_seq = 0, git = {}, git_at = {}, git_ver = {}, git_seq = 0, prs = {}, prs_at = {}, prs_gh = nil, prs_message = nil, prs_seq = 0, prs_ver = {}}
+		local s: any = {cx = cx, mode = args and args[1] or "projects", ctx_cwd = carried_cwd or (args and args[2] or ""), want_repo = true, view = "mine", recent_filter = initial_filter(), recent_scope = nil, recent_pending = nil, recent_error = nil, projects = {}, pinned = {}, recent = {}, marked = {}, snoozed = {}, expanded = {}, more = {}, settings = {icon_style = "color"}, query = tf.new(""), query_all = false, scope = "all", sort = "updated", results = {}, total = 0, offset = 0, page = 0, rows = {}, order = {}, gen = 0, tokens = {}, alive = true, busy = false, indexing = false, loaded = false, archived = {}, live = {}, launch_pending = false, launch_slow = false, launch_wait_seq = 0, git = {}, git_at = {}, git_ver = {}, git_seq = 0, prs = {}, prs_at = {}, prs_gh = nil, prs_message = nil, prs_seq = 0, prs_ver = {}}
 		workspaces.init(s, live, function(state: any, cwd: string, choose: boolean?)
 			if state.launch_pending then return end
 			cancel_flow(state)
@@ -3096,11 +3646,16 @@ local panel: BlockDef<any> = {
 		end, function(state: any)
 			change_mode(state, "projects")
 		end)
-		s.live_hist = {}; s.heat = {}
+		s.live_hist = {}; s.heat = {}; s.drops = 0; s.clearing = {}; s.picked = {}; s.pick_anchor = nil
+		panels[s] = true
 		-- Tern calls `resize` only when the size changes, so a reloaded panel never hears of its width again.
 		s.cols = cx.cols
 		local ok_ascii, kv_ascii = pcall(tern.kv.get, ASCII_KEY)
 		s.ascii = not (ok_ascii and kv_ascii == false)
+		local ok_work, kv_work = pcall(tern.kv.get, "tpzh-show-working")
+		s.show_working = ok_work and kv_work == true
+		local ok_snz, kv_snz = pcall(tern.kv.get, "tpzh-show-snoozed")
+		s.show_snoozed = ok_snz and kv_snz == true
 		if saved then
 			if saved.mode == "workspaces" then s.mode = "workspaces" end
 			if saved.view == "mine" or saved.view == "discovered" then s.view = saved.view end
@@ -3151,7 +3706,7 @@ local panel: BlockDef<any> = {
 			table.insert(buttons, c.icon_button("x", "dismiss-error", "忽略", {variant = "ghost", size = "xs"}))
 			table.insert(children, c.banner("error", "error", "warn", fmt.error(s.error), buttons))
 		end
-		if s.busy and not s.editor and not s.picker and not s.confirm then table.insert(children, c.banner("busy", "info", nil, (s.busy_label or "处理中…") .. " 改动在继续进行。", nil, true)) end
+		if s.busy and s.busy_label and not s.editor and not s.picker and not s.confirm then table.insert(children, c.banner("busy", "info", nil, s.busy_label .. " 改动在继续进行。", nil, true)) end
 		if s.mode == "settings" then
 			table.insert(children, settings_view(s))
 		elseif s.mode == "workspaces" then
@@ -3162,6 +3717,12 @@ local panel: BlockDef<any> = {
 			table.insert(children, list_view(s))
 			local pg = pager(s)
 			if pg then table.insert(children, pg) end
+			if s.undo then
+				table.insert(children, ui.el("div", {key = "undo", class = "tp-undo", attrs = {role = "status"}}, {
+					ui.el("span", {class = "tp-undo-t", text = s.undo.text}),
+					c.button("撤销", "undo", {size = "xs", variant = "ghost", title = "撤销（Ctrl+Z）"}),
+				}))
+			end
 			-- The drawer covers the lower part: the list keeps the selection above it.
 			if s.preview then table.insert(children, ui.el("div", {key = "preview-space", class = "tp-preview-space"})) end
 		end
@@ -3198,9 +3759,11 @@ local panel: BlockDef<any> = {
 		end
 		if s.confirm then return confirm_key(s, k) end
 		if s.menu then return menu_key(s, k) end
-		if k.name == "escape" and s.preview and s.mode ~= "settings" and s.mode ~= "workspaces" then close_preview(s); return true end
-		if s.mode == "workspaces" and workspaces.key(s, k) then return true end
+		if (k.name == "z" and (k.ctrl or k.meta) and not k.shift) and s.undo then triage.run_undo(s); return true end
 		local name = k.name
+		if name == "escape" and s.preview and s.mode ~= "settings" and s.mode ~= "workspaces" then close_preview(s); return true end
+		if name == "escape" and s.picked and next(s.picked) ~= nil then triage.clear_picks(s); return true end
+		if s.mode == "workspaces" and workspaces.key(s, k) then return true end
 		if name == "tab" then
 			local stops = {"projects", "search", "settings"}
 			if s.workspaces.available then table.insert(stops, 2, "workspaces") end
@@ -3214,15 +3777,38 @@ local panel: BlockDef<any> = {
 		if name == "escape" and s.mode ~= "search" then
 			s.sel = nil; s.settings_focus = nil; return true
 		end
+		if name == "paste" and s.mode == "projects" then return triage.drop_folders(s, k.text or "") end
 		if s.mode == "settings" then return settings_key(s, k) end
 		if name == "f10" and k.shift then open_menu(s, nil); return true end
-		if name == "up" or name == "down" then nav(s, if name == "up" then -1 else 1); return true end
+		if k.alt and (name == "up" or name == "down") and s.mode == "projects" then
+			local row = s.rows[s.sel or ""]
+			if row and row.kind == "project" then step_project(s, s.sel, if name == "up" then -1 else 1); return true end
+		end
+		if name == "up" or name == "down" then
+			if k.shift and s.mode == "projects" and not (k.ctrl or k.alt or k.meta) then
+				if not (s.pick_anchor and s.rows[s.pick_anchor]) and s.sel and s.rows[s.sel] and s.rows[s.sel].kind == "session" then s.pick_anchor = s.sel end
+				nav(s, if name == "up" then -1 else 1)
+				if s.sel then triage.pick(s, s.sel, "range") end
+				return true
+			end
+			nav(s, if name == "up" then -1 else 1); return true
+		end
 		if name == "page_up" or name == "page_down" then for _ = 1, 10 do nav(s, if name == "page_up" then -1 else 1); if s.loading then break end end; return true end
 		if name == "enter" then activate(s, s.sel); return true end
 		if name == "y" and k.ctrl then action(s, "copy-resume-command", nil); return true end
 		if s.mode == "projects" then
 			-- Space previews here only: in Search it types into the query.
 			if name == "space" then action(s, "preview", nil); return true end
+			if name == "x" and not (k.ctrl or k.alt or k.meta or k.shift) then
+				local row = s.rows[s.sel or ""]
+				if row and row.kind == "session" then triage.pick(s, s.sel, "toggle") end
+				return true
+			end
+			if not (k.ctrl or k.alt or k.meta) and string.match(name, "^[1-9]$") then
+				local key = triage.jump_keys(s)[tonumber(name)]
+				if key then activate(s, key) end
+				return true
+			end
 			if name == "left" or name == "right" then
 				local row = s.rows[s.sel or ""]
 				if row and row.kind == "project" then
@@ -3272,14 +3858,27 @@ local panel: BlockDef<any> = {
 			if ok and type(data) == "table" then
 				s.live_payload = ev.value
 				record_live(s, data); s.live = data; stat_update(s); fig_wake(s)
-				-- Rows already read their state at render; only a change in 需要你's chats rebuilds them,
+				-- Rows already read their state at render; only a change in 需要你 (or 工作中 while open) rebuilds them,
 				-- so the page and selection stay put otherwise. The drawer follows a selection that left.
-				if s.mode == "projects" and select(2, attention_chats(s)) ~= s.attention_sig then rebuild(s); follow_preview(s) end
+				if s.mode == "projects" and select(4, attention_chats(s)) ~= s.attention_sig then rebuild(s); follow_preview(s) end
 				cx:render()
 			end
 			return
 		end
+		if name == "action" and ev.act == "project-drop" then
+			-- Tern hides a dropped name until its row changes: a new key shows it at once, moved or refused.
+			s.drops += 1
+			local from, to = string.match(ev.item or "", "^main%.rows%.(.+)%.name%d+$"), string.match(id, "^main%.rows%.(.+)$")
+			if from and to then move_project(s, from, to, ev.value) end
+			cx:render()
+			return
+		end
 		if name == "action" and ev.act == "follow-chat" then
+			if type(ev.value) == "string" then
+				for _, chat in s.marked or {} do
+					if type(chat) == "table" and live_chat_matches(chat, ev.value) then triage.clear_marks(s, chat) end
+				end
+			end
 			if follow_chat(s, ev.value) then s.pending_follow = nil
 			else
 				s.pending_follow = ev.value
@@ -3361,7 +3960,7 @@ local panel: BlockDef<any> = {
 			elseif not s.editor and not s.confirm and not s.menu and id == "main.rows" then
 				local key = string.match(item, "^main%.rows%.(.+)$") or item
 				local row = s.rows[key]
-				if row and navigable(row) then s.sel = key; if name == "activate" then activate(s, key) else request_prs(s) end end
+				if row and navigable(row) then triage.clear_picks(s); s.sel = key; if name == "activate" then activate(s, key) else request_prs(s) end end
 			end
 		elseif name == "action" then
 			local act, value = ev.act or "", ev.value
@@ -3385,6 +3984,39 @@ local panel: BlockDef<any> = {
 				if act == "confirm" and value then confirm_action(s, value) end
 			elseif s.menu then
 				if act == "menu" and value then menu_activate(s, value) end
+			elseif not s.busy and (act == "row" or act == "subtoggle") then
+				local key = fmt.unpct(type(value) == "string" and value or (string.match(id, "^main%.rows%.(.+)$") or ""))
+				local row = s.rows[key]
+				local handled = false
+				if row and row.kind == "session" then
+					handled = true
+					local mods = type(ev.mods) == "table" and ev.mods or {}
+					local function has_mod(name: string): boolean
+						for _, m in mods do if m == name then return true end end
+						return false
+					end
+					if has_mod("shift") then
+						triage.pick(s, key, "range")
+						s.sel = key
+					elseif has_mod("ctrl") or has_mod("meta") then
+						triage.pick(s, key, "toggle")
+						s.sel = key
+					elseif act == "row" then
+						triage.clear_picks(s)
+						s.sel = key
+						request_prs(s)
+					else
+						triage.clear_picks(s)
+						action(s, "subtoggle", fmt.pct(key))
+					end
+				end
+				if not handled then
+					if value == nil then
+						local target = string.match(id, "^main%.rows%.(.+)$")
+						if target and s.rows[target] and table.find(menu_ids(s, target), act) then value = fmt.pct(target) end
+					end
+					action(s, act, value)
+				end
 			else
 				if value == nil then
 					local target = string.match(id, "^main%.rows%.(.+)$")

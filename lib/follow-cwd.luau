@@ -6,13 +6,22 @@ local KIND = "tern-projects-zh.panel"
 -- Tab id -> its last focused shell, recorded whether or not the tab has a panel yet.
 local last: {[number]: number} = {}
 local loaded = false
+local warned: {[number]: boolean} = {}
 
 local function shell(p: any): boolean
 	return p ~= nil and p.tab ~= nil and (p.kind == "terminal" or p.kind == "agent")
 end
 local function send(cx: any, panel: number, cwd: any)
 	if type(cwd) == "string" and cwd ~= "" then
-		cx.session:event(panel, {ev = "action", id = "main", act = "follow-cwd", value = cwd})
+		local ok, err = pcall(function()
+			cx.session:event(panel, { ev = "action", id = "main", act = "follow-cwd", value = cwd })
+		end)
+		if ok then
+			warned[panel] = nil
+		elseif not warned[panel] then
+			warned[panel] = true
+			tern.log.warn("tern-projects-zh: follow-cwd to pane " .. tostring(panel) .. " failed: " .. tostring(err))
+		end
 	end
 end
 -- The focused shell when it is in the panel's tab (it may have moved there without a new focus),

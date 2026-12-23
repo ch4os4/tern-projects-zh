@@ -58,4 +58,32 @@ function input.edit(field: tf.Field, ev: UiEvent): boolean
 	field.cur = #single_line(string.sub(raw, 1, cursor))
 	return true
 end
+-- Split a shell-escaped drop payload on unescaped spaces; keep up to 20 absolute paths.
+function input.dropped_paths(text: string): {string}
+	local tokens = {}
+	local buf = {}
+	local i = 1
+	while i <= #text do
+		local ch = string.sub(text, i, i)
+		if ch == "\\" and i < #text then
+			table.insert(buf, string.sub(text, i + 1, i + 1))
+			i += 2
+		elseif ch == " " then
+			if #buf > 0 then table.insert(tokens, table.concat(buf)); buf = {} end
+			i += 1
+		else
+			table.insert(buf, ch)
+			i += 1
+		end
+	end
+	if #buf > 0 then table.insert(tokens, table.concat(buf)) end
+	local paths = {}
+	for _, tok in tokens do
+		if string.sub(tok, 1, 1) == "/" or string.sub(tok, 1, 2) == "\\\\" or string.match(tok, "^%a:[/\\]") then
+			table.insert(paths, tok)
+			if #paths == 20 then break end
+		end
+	end
+	return paths
+end
 return input

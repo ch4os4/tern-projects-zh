@@ -112,6 +112,8 @@ pub struct SessionJson {
     pub resume: serde_json::Value,
     pub pinned: bool,
     pub archived: bool,
+    pub unread: bool,
+    pub snooze_until_ms: Option<i64>,
     /// Spawning session's uid for subagent transcripts, otherwise absent.
     pub parent: Option<String>,
     pub assignment: Assignment,

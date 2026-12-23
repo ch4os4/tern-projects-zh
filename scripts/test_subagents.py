@@ -129,7 +129,9 @@ for _, e in it.props.actions.menu do if type(e) == "table" and e.id == "toggle-s
 check(subs_entry ~= nil and subs_entry.label == "展开/收起子代理", "the parent's right-click menu offers expansion, labelled in Chinese")
 local last = it.props.actions.menu[#it.props.actions.menu]
 check(type(last) == "table" and last.id == "copy" and last.label == "复制", "Tern's Copy row is named in Chinese")
-check(type(it.props.value) == "table" and it.props.value[1].props.text == "子代理 2\u{2003}", "the parent row labels its subagent count")
+local subs_label = nil
+for _, sp in (type(it.props.value) == "table" and it.props.value or {}) do if type(sp) == "table" and type(sp.props and sp.props.text) == "string" and string.find(sp.props.text, "^子代理 ") then subs_label = sp.props.text end end
+check(subs_label == "子代理 2\u{2003}", "the parent row labels its subagent count")
 -- Expanding reveals the children nested under their parent, deepest last.
 action(s, "subtoggle", "project%3A1%3Aomp%3Am1")
 check(row(s, "project:1:omp:c1") ~= nil and row(s, "project:1:omp:c2") ~= nil, "expanding reveals both children")

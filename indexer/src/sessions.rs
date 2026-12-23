@@ -86,6 +86,8 @@ fn rows(conn: &Connection, sql: &str, values: &[SqlValue], home: &str, recaps: &
                 snippet: r.get::<_, Option<String>>(18)?.map(|s| s.replace('\u{200b}', "")),
                 pinned: r.get::<_, Option<i64>>(19)?.is_some(),
                 archived: r.get::<_, Option<i64>>(20)?.is_some(),
+                unread: r.get::<_, Option<i64>>(24)?.is_some(),
+                snooze_until_ms: r.get(25)?,
                 parent,
                 assignment: Assignment {
                     mode: r.get(21)?,
@@ -101,7 +103,7 @@ fn rows(conn: &Connection, sql: &str, values: &[SqlValue], home: &str, recaps: &
     Ok(rows)
 }
 fn select(snippet: &str) -> String {
-    format!("SELECT s.uid,s.agent,s.id,{TITLE},s.cwd,s.project_root,s.worktree_root,s.branch,s.model,s.created_ms,s.updated_ms,s.messages,s.last_assistant,s.resume,s.parent,s.interrupted,s.tokens,s.cost,{snippet},cs.pinned_ms,cs.archived_ms,COALESCE(cs.assignment,'automatic'),cs.project_id,CASE WHEN cs.title IS NOT NULL AND cs.title<>'' THEN 1 ELSE 0 END FROM sessions s")
+    format!("SELECT s.uid,s.agent,s.id,{TITLE},s.cwd,s.project_root,s.worktree_root,s.branch,s.model,s.created_ms,s.updated_ms,s.messages,s.last_assistant,s.resume,s.parent,s.interrupted,s.tokens,s.cost,{snippet},cs.pinned_ms,cs.archived_ms,COALESCE(cs.assignment,'automatic'),cs.project_id,CASE WHEN cs.title IS NOT NULL AND cs.title<>'' THEN 1 ELSE 0 END,cs.unread_ms,cs.snooze_until_ms FROM sessions s")
 }
 fn page(limit: i64, offset: i64) -> Result<()> {
     anyhow::ensure!(
@@ -315,8 +317,34 @@ fn projection(
         "invalid snapshot limits"
     );
     let (conn, lib) = open(db_path)?;
+    let settings = lib.settings()?;
+    let created_sort = settings["project_sort"] == "created";
     let recaps = crate::recaps::load(Path::new(home));
-    let sessions = visible(&conn, home, &recaps)?;
+    let visible_sessions = visible(&conn, home, &recaps)?;
+    let now = library::now_ms();
+    let is_snoozed = |s: &SessionJson| s.snooze_until_ms.is_some_and(|t| t > now);
+    let positions: std::collections::HashMap<String, usize> = visible_sessions.iter().enumerate().map(|(i, s)| (s.uid.clone(), i)).collect();
+    let mut hidden_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (i, s) in visible_sessions.iter().enumerate() {
+        if is_snoozed(s) || parent_index(s, &positions).is_some_and(|p| hidden_idx.contains(&p)) {
+            hidden_idx.insert(i);
+        }
+    }
+    let hidden_uids: std::collections::HashSet<String> = visible_sessions.iter().enumerate()
+        .filter(|(i, _)| hidden_idx.contains(i))
+        .map(|(_, s)| s.uid.clone())
+        .collect();
+    let mut snoozed: Vec<SessionJson> = Vec::new();
+    let mut sessions: Vec<SessionJson> = Vec::new();
+    for (i, s) in visible_sessions.into_iter().enumerate() {
+        if hidden_idx.contains(&i) {
+            if is_snoozed(&s) { snoozed.push(s); }
+        } else {
+            sessions.push(s);
+        }
+    }
+    snoozed.sort_by_key(|s| s.snooze_until_ms);
+    let marked: Vec<&SessionJson> = sessions.iter().filter(|s| s.unread || s.snooze_until_ms.is_some()).collect();
     // `recent_cwd` keeps only chats started where Search's Worktree scope would find them.
     // Ignored sources are already absent from `sessions`, so they stay hidden here too.
     let recent_roots = recent_cwd.map(|cwd| scope_roots("workspace", cwd, home).1);
@@ -329,7 +357,7 @@ fn projection(
         .filter(|s| recent_roots.as_ref().is_none_or(|roots| roots.contains(&s.worktree_root)))
         .take(recent as usize)
         .collect();
-    let pinned = rows(
+    let pinned: Vec<SessionJson> = rows(
         &conn,
         &format!(
             "{}{JOIN}WHERE {VISIBLE} AND cs.pinned_ms IS NOT NULL ORDER BY cs.pinned_ms DESC,s.uid",
@@ -338,7 +366,10 @@ fn projection(
         &[],
         home,
         &recaps,
-    )?;
+    )?
+        .into_iter()
+        .filter(|s| !is_snoozed(s) && !hidden_uids.contains(&s.uid))
+        .collect();
     let mut hidden_groups = 0usize;
     let projects = if view == "mine" {
         let projects = lib.projects()?;
@@ -372,10 +403,14 @@ fn projection(
 			result.push((!matching.is_empty(),updated,p.created_ms,p.id.parse::<i64>()?,json!({"id":p.id,"name":p.name,"icon":p.icon,"folders":p.folders,"default_harness":p.default_harness,"default_model":p.default_model,"hidden":hidden,"count":root_count,"updated_ms":updated,"sessions":page_sessions,"usage":usage})));
         }
         result.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then(b.2.cmp(&a.2))
-                .then(a.3.cmp(&b.3))
+            if created_sort {
+                b.2.cmp(&a.2).then(a.3.cmp(&b.3))
+            } else {
+                b.0.cmp(&a.0)
+                    .then(b.1.cmp(&a.1))
+                    .then(b.2.cmp(&a.2))
+                    .then(a.3.cmp(&b.3))
+            }
         });
         result.into_iter().map(|r| r.4).collect::<Vec<_>>()
     } else {
@@ -426,9 +461,16 @@ fn projection(
 			groups[i]["sessions"] = serde_json::to_value(page_sessions)?;
 		}
 		hidden_groups = skipped.len();
+		if created_sort {
+			let mut order: Vec<usize> = (0..groups.len()).collect();
+			order.sort_by_key(|&i| std::cmp::Reverse(group_sessions[i].iter().map(|s| s.created_ms).min().unwrap_or(0)));
+			let mut reordered: Vec<Value> = Vec::with_capacity(groups.len());
+			for i in order { reordered.push(std::mem::take(&mut groups[i])); }
+			groups = reordered;
+		}
 		groups
 	};
-    Ok(json!({"projects":projects,"pinned":pinned,"recent":recents,"settings":lib.settings()?,"hidden":hidden_groups,"ignored_sources":lib.ignored_sources()?}))
+    Ok(json!({"projects":projects,"pinned":pinned,"recent":recents,"snoozed":snoozed,"marked":marked,"settings":settings,"hidden":hidden_groups,"ignored_sources":lib.ignored_sources()?}))
 }
 /// Scratch locations are noise in the workspace list: the OS temp directory and Claude Code's
 /// `.claude-quarantine` sandbox. A home inside the temp directory (test fixtures) keeps its groups.

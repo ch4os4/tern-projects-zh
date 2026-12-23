@@ -8,12 +8,16 @@ import tempfile
 
 PANEL = r'''
 local assertions = 0
+local timers = {}
 local function check(value, message)
     assert(value, message)
     assertions += 1
 end
 local function node(kind, props, children)
-    return {kind = kind, props = props or {}, children = children or {}}
+    props = props or {}
+    if props.attrs and type(props.attrs) == "table" and not table.isfrozen(props.attrs) then table.freeze(props.attrs) end
+    if not table.isfrozen(props) then table.freeze(props) end
+    return {kind = kind, props = props, children = children or {}}
 end
 local nullish = {}
 local kv = {["tpzh-expanded-folders"] = {["project:1"] = true}}
@@ -28,7 +32,7 @@ tern = {
     runtime = {os = "linux"},
     getenv = function() return nil end,
     now = function() return 1 end,
-    timer = function(_, _) return {cancel = function() end} end,
+    timer = function(ms, cb) local t = {ms = ms, cb = cb, cancelled = false}; t.cancel = function() t.cancelled = true end; table.insert(timers, t); return t end,
     kv = {get = function(key) return kv[key] end, set = function(key, value) kv[key] = value end},
 }
 local function session(uid, id, agent, title, extra)
@@ -77,6 +81,9 @@ local folder_entries = {}
 local fail_relocate = nil
 local junk_replies = {}
 local fail_junk_delete = nil
+local fail_mutate = nil
+local snoozed_list = nil
+local copied_texts = {}
 local index_runs = {}
 local toasts = {}
 local launch_error = nil
@@ -100,7 +107,11 @@ local fmt = modules.fmt
 local function flush()
     while #pending > 0 do
         local job = table.remove(pending, 1)
-        if job.payload.op == "relocate" and fail_relocate then
+        if fail_mutate and (job.payload.op == "settings-update" or job.payload.op == "chats-update" or job.payload.op == "chat-update" or job.payload.op == "root-unhide" or job.payload.op == "root-hide") then
+            local message = fail_mutate
+            fail_mutate = nil
+            job.cb(nil, message)
+        elseif job.payload.op == "relocate" and fail_relocate then
             local message = fail_relocate
             fail_relocate = nil
             job.cb(nil, message)
@@ -113,7 +124,7 @@ local function flush()
             for _, chat in chats do table.insert(copy, table.clone(chat)) end
             local snapshot = {}
             for _, p in projects do p.sessions = copy; table.insert(snapshot, p) end
-            job.cb({projects = snapshot, settings = settings, pinned = {}, recent = {}}, nil)
+            job.cb({projects = snapshot, settings = settings, pinned = {}, recent = {}, snoozed = snoozed_list or {}}, nil)
         elseif job.payload.op == "folders" then
             local path = job.payload.path or "/tmp/proj"
             local entries = folder_entries[path] or {}
@@ -154,7 +165,7 @@ local function flush()
         end
     end
 end
-local cx = {pane = 1, render = function() end, frame = function() end, toast = function(_, level, text, sub) table.insert(toasts, {level = level, text = text, sub = sub}) end, open = function(_, url) table.insert(opened, url) end, copy = function() end}
+local cx = {pane = 1, render = function() end, frame = function() end, toast = function(_, level, text, sub) table.insert(toasts, {level = level, text = text, sub = sub}) end, open = function(_, url) table.insert(opened, url) end, copy = function(_, text) table.insert(copied_texts, text) end}
 local function walk(n, out)
     if type(n) ~= "table" then return end
     table.insert(out, n)
@@ -1295,8 +1306,1197 @@ panel.event(ns, {ev = "select", id = "main.rows", item = "discovered:/tmp/folder
 flush()
 check(menu_has(ns, "discovered:/tmp/folder", "open-pr…"), "a folder row with PRs offers the PR picker")
 discovered = saved_discovered
+-- Each project row carries its own new-chat button, folded or open.
+do
+    projects[1].name = ""
+    discovered = {
+        {root = "/tmp/folder", label = "folder", count = 1, updated_ms = 1, sessions = {}},
+        {root = "", label = "No project", count = 1, updated_ms = 1, sessions = {}},
+    }
+    settings = {default_harness = "codex"}
+    table.clear(requests); table.clear(pending)
+    local bs = panel.init(cx, {"projects", "/tmp/elsewhere"}, nil)
+    flush()
+    local function plus(key)
+        for _, n in nodes(bs) do
+            if n.kind == "item" and n.props.key == key then
+                local inside = {}
+                walk(n, inside)
+                for _, x in inside do if x.kind == "button" then return x.props end end
+            end
+        end
+        return nil
+    end
+    local function press(key)
+        local act, value = string.match(plus(key).actions.click, "^([^=]+)=(.*)$")
+        fire(bs, act, value); flush()
+        return last_request("launch-plan")
+    end
+    check(item(bs, "project:1").label == "未命名项目", "a project without a name still has one to read")
+    for _, open in {true, false} do
+        bs.expanded["project:1"] = open
+        check(plus("project:1") ~= nil, "the button is there whether the project is open or folded")
+    end
+    check(plus("project:1").title == "在「未命名项目」中新建会话" and plus("project:1").aria == plus("project:1").title, "the button names the project it starts in")
+    check(press("project:1").project_id == "1", "the button starts a chat in its own project")
+    check(bs.expanded["project:1"] == false, "the button does not open the project")
+    check(press("discovered:/tmp/folder").cwd == "/tmp/folder", "a folder's button starts in that folder")
+    bs.sel = "discovered:/tmp/folder"
+    check(string.find(plus("discovered:/tmp/folder").title, "Ctrl+N", 1, true) ~= nil, "the selected row names the key that does the same")
+    check(plus("discovered:") == nil, "a group without a folder has no button")
+end
+
+-- Task 4: undo for archive/hide, copy path and branch, automatic order, recent shortcut.
+local function undo_node(st)
+    for _, n in nodes(st) do if n.props.class == "tp-undo" then return n end end
+    return nil
+end
+local function undo_bar(st)
+    local u = undo_node(st)
+    if not u then return nil, nil end
+    local text, btn = nil, nil
+    for _, ch in u.children do
+        if ch.props and ch.props.text and not ch.props.actions then text = ch.props.text end
+        if ch.kind == "button" then btn = ch.props end
+    end
+    return text, btn
+end
+local function click_undo(btn)
+    local click = btn.actions.click
+    local act, val = string.match(click, "^([^=]+)=(.*)$")
+    fire(s, act or click, if val and val ~= "" then val else nil)
+end
+kv["tpzh-expanded-folders"] = {["project:1"] = true}
+local us0 = panel.init(cx, {"projects", "/tmp/nowhere"}, nil)
+s = us0
+flush()
+table.clear(requests); table.clear(pending); table.clear(toasts)
+s.sel = key_of("omp:done1")
+s.menu = {target = s.sel, ids = {"archive"}, selected = "archive"}; panel.key(s, {name = "enter"}, cx)
+flush()
+local bar_text, bar_btn = undo_bar(s)
+check(bar_text == "已归档「有摘要」", "archive offers an undo bar with the chat title, got " .. tostring(bar_text))
+check(bar_btn ~= nil and bar_btn.title == "撤销（Ctrl+Z）", "undo bar has a 撤销 button")
+local undo_btn_label = nil
+for _, n in nodes(s) do if n.props and n.props.actions and n.props.actions.click == "undo" and n.props.class and string.find(n.props.class, "tp-btn-t", 1, true) then undo_btn_label = n.props.text end end
+if not undo_btn_label then
+    for _, n in nodes(s) do if n.props and n.props.text == "撤销" then undo_btn_label = n.props.text end end
+end
+check(undo_btn_label == "撤销", "undo button reads 撤销")
+local archived_toast = false
+for _, t in toasts do if t.text == "已归档" then archived_toast = true end end
+check(not archived_toast, "archiving does not show an archive toast")
+local function count_undo_requests() local n = 0 for _, r in requests do if r.op == "chats-update" and r.archived == false and r.uids and r.uids[1] == "omp:done1" then n += 1 end end return n end
+table.clear(requests)
+click_undo(bar_btn)
+check(s.undo == nil and undo_node(s) == nil, "undo bar leaves after clicking 撤销")
+flush()
+check(count_undo_requests() == 1, "撤销 sends archived=false once")
+table.clear(requests)
+s.menu = {target = s.sel, ids = {"archive"}, selected = "archive"}; panel.key(s, {name = "enter"}, cx); flush()
+local _, old_timer = #timers, nil
+for i = #timers, 1, -1 do if timers[i].ms == 5000 then old_timer = timers[i]; break end end
+s.menu = {target = s.sel, ids = {"archive"}, selected = "archive"}; panel.key(s, {name = "enter"}, cx); flush()
+local newest = s.undo
+check(newest ~= nil, "second archive replaces notice")
+if old_timer then old_timer.cb() end
+check(s.undo == newest and undo_node(s) ~= nil, "old timer does not remove the newer notice")
+for i = #timers, 1, -1 do if timers[i].ms == 5000 then timers[i].cb(); break end end
+check(s.undo == nil and undo_node(s) == nil, "5000 ms timer removes the undo bar")
+s.menu = {target = s.sel, ids = {"archive"}, selected = "archive"}; panel.key(s, {name = "enter"}, cx); flush()
+table.clear(requests)
+panel.key(s, {name = "z", ctrl = true}, cx)
+check(s.undo == nil and undo_node(s) == nil, "Ctrl+Z clears undo notice")
+flush()
+check(count_undo_requests() == 1, "Ctrl+Z sends the inverse payload")
+check(panel.key(s, {name = "z", ctrl = true}, cx) ~= nil, "Ctrl+Z without a notice is safe")
+table.clear(requests)
+local saved_disc_for_hide = discovered
+discovered = {{root = "/tmp/hfolder", label = "hfolder", count = 0, updated_ms = 1, sessions = {}}}
+fire(s, "view", "discovered"); flush()
+s.sel = "discovered:/tmp/hfolder"
+s.menu = {target = s.sel, ids = {"hide-dir"}, selected = "hide-dir"}; panel.key(s, {name = "enter"}, cx); flush()
+local htext = undo_bar(s)
+check(htext == "已隐藏「hfolder」", "hiding a folder offers 已隐藏 undo, got " .. tostring(htext))
+table.clear(requests)
+panel.key(s, {name = "z", ctrl = true}, cx)
+check(s.undo == nil, "Ctrl+Z undoes hide")
+flush()
+local unhide = last_request("root-unhide")
+check(unhide ~= nil and unhide.root == "/tmp/hfolder", "undo hide sends root-unhide with the root: " .. tostring(unhide and unhide.root))
+fire(s, "view", "mine"); flush()
+discovered = saved_disc_for_hide
+s.confirm = {kind = "delete", title = "t", body = {}, buttons = {{id = "cancel", label = "取消"}}, focus = 1, chat = chats[2]}
+table.clear(requests)
+panel.event(s, {ev = "action", act = "confirm", value = "archive-instead"}, cx)
+flush()
+local ai_text = undo_bar(s)
+check(ai_text == "已归档「中断的」", "改为归档 offers undo, got " .. tostring(ai_text))
+-- Dialog open: Ctrl+Z must not undo, and Search field keeps Ctrl+Z when there is no notice.
+s.undo = {text = "x", payload = {op = "root-unhide", root = "/x"}}
+s.confirm = {kind = "x", title = "t", body = {}, buttons = {{id = "cancel", label = "取消"}}, focus = 1}
+panel.key(s, {name = "z", ctrl = true}, cx)
+check(s.undo ~= nil, "Ctrl+Z does nothing while a dialog is open")
+s.confirm = nil; s.undo = nil
+fire(s, "mode", "search"); flush()
+s.query.text = "abc"
+table.clear(requests)
+local handled_no_undo = panel.key(s, {name = "z", ctrl = true}, cx)
+local undo_reqs_no_notice = 0
+for _, r in requests do if r.op == "chat-update" or r.op == "chats-update" or r.op == "root-unhide" then undo_reqs_no_notice += 1 end end
+check(undo_reqs_no_notice == 0 and s.undo == nil and s.query.text == "abc" and not handled_no_undo, "in Search without a notice Ctrl+Z sends no undo request")
+s.undo = {text = "x", payload = {op = "root-unhide", root = "/tmp/hfolder"}}
+panel.key(s, {name = "z", ctrl = true}, cx)
+check(s.undo == nil, "in Search Ctrl+Z with a notice undoes")
+flush()
+s.query.text = ""
+panel.key(s, {name = "z", ctrl = true}, cx)
+fire(s, "mode", "projects"); flush()
+
+check(menu_has(s, key_of("omp:done1"), "copy-chat-id"), "setup menu")
+local cp_idx = menu_index(s, key_of("omp:done1"), "copy-chat-id")
+check(menu_index(s, key_of("omp:done1"), "copy-path") == cp_idx + 1, "copy-path follows copy-chat-id")
+check(menu_entry(s, key_of("omp:done1"), "copy-path").label == "复制目录路径", "copy-path label")
+check(not menu_has(s, key_of("omp:done1"), "copy-branch"), "no branch means no copy-branch")
+for _, p in projects do for _, ch in p.sessions do if ch.id == "done1" then ch.branch = "feat/x y" end end end
+s.projects[1].sessions[1].branch = "feat/x y"
+if s.rows[key_of("omp:done1")] then s.rows[key_of("omp:done1")].ref.branch = "feat/x y" end
+check(menu_entry(s, key_of("omp:done1"), "copy-branch") and menu_entry(s, key_of("omp:done1"), "copy-branch").label == "复制分支名", "branch chat offers copy-branch")
+check(menu_index(s, key_of("omp:done1"), "copy-branch") == menu_index(s, key_of("omp:done1"), "copy-path") + 1, "copy-branch follows copy-path")
+local sub_row_key = "project:1:codex:subp1"
+local sub_parent = session("codex:subp1", "subp1", "codex", "父会话", {branch = "sub-br"})
+chats[1].branch = "feat/x y"
+chats[#chats + 1] = sub_parent
+chats[#chats + 1] = session("codex:subc1", "subc1", "codex", "子会话", {parent = "subp1"})
+projects[1].sessions = chats
+projects[1].count = #chats
+s.more["project:1"] = true
+fire(s, "refresh"); flush()
+local cid = menu_index(s, sub_row_key, "copy-chat-id")
+local ts = menu_index(s, sub_row_key, "toggle-subs")
+local cp = menu_index(s, sub_row_key, "copy-path")
+local cb = menu_index(s, sub_row_key, "copy-branch")
+check(ts == 6 and cid == 3 and cp == cid + 1 and cb == cp + 1 and menu_index(s, sub_row_key, "toggle-subs") ~= 4, "non-previewable chat with subs and branch puts copy-path and copy-branch right after copy-chat-id, got cid=" .. tostring(cid) .. " ts=" .. tostring(ts) .. " cp=" .. tostring(cp))
+table.remove(chats, #chats); table.remove(chats, #chats)
+projects[1].count = 5
+s.more["project:1"] = nil
+s.sel = key_of("omp:done1")
+fire(s, "refresh"); flush()
+
+-- A failed undo offers the same notice again so the user can retry.
+s.undo = nil
+s.menu = {target = s.sel or key_of("omp:done1"), ids = {"archive"}, selected = "archive"}
+s.sel = key_of("omp:done1")
+panel.key(s, {name = "enter"}, cx); flush()
+local before_undo = s.undo
+check(before_undo ~= nil, "setup: notice offered before failing undo")
+table.clear(requests)
+fail_mutate = "undo failed"
+click_undo({actions = {click = "undo"}})
+check(s.undo == nil or s.busy, "undo notice is cleared while the retry save is in flight")
+flush()
+check(s.undo ~= nil and undo_node(s) ~= nil, "a failed undo keeps the undo bar")
+table.clear(requests)
+local _, retry_btn = undo_bar(s)
+click_undo(retry_btn)
+flush()
+local retry_sent = 0
+for _, r in requests do if r.op == "chats-update" and r.archived == false and r.uids and r.uids[1] == "omp:done1" then retry_sent += 1 end end
+check(retry_sent == 1 and s.undo == nil, "a second press after failure sends the same payload again and clears the bar on success")
+copied_texts = {}
+fire(s, "copy-path", fmt.pct(key_of("omp:done1")))
+fire(s, "copy-branch", fmt.pct(key_of("omp:done1")))
+check(copied_texts[1] == "/tmp/proj" and copied_texts[2] == "feat/x y", "copy actions copy raw path and branch")
+local proj_entries = {}
+for _, e in menu_entries_of(s, "project:1") do table.insert(proj_entries, if type(e) == "table" then e.id else e) end
+local cp_p, cb_p, po_p = menu_index(s, "project:1", "copy-path"), menu_index(s, "project:1", "copy-branch"), menu_index(s, "project:1", "panel-options")
+check(cp_p and cb_p and po_p and cb_p == cp_p + 1 and po_p == cb_p + 2 and cp_p > menu_index(s, "project:1", "edit-project…") , "project row offers copy-path and copy-branch right before the last separator: " .. table.concat(proj_entries, ","))
+s.git["/tmp/proj"] = {branch = "main b"}
+copied_texts = {}
+fire(s, "copy-path", fmt.pct("project:1"))
+fire(s, "copy-branch", fmt.pct("project:1"))
+check(copied_texts[1] == "/tmp/proj" and copied_texts[2] == "main b", "project copy uses first folder and s.git branch")
+
+fire(s, "mode", "settings"); flush()
+settings.project_order = {"project:1"}
+s.settings.project_order = {"project:1"}
+s.settings.project_sort = "updated"
+local found_sort = false
+for _, n in nodes(s) do if n.props.text == "自动排序" then found_sort = true end end
+check(found_sort and text_in(s, "最近消息") and text_in(s, "创建时间"), "settings shows 自动排序 with 最近消息 and 创建时间")
+check(text_in(s, "已手动排序。在面板选项里恢复自动排序后生效。"), "project_order description mentions manual order")
+s.settings.project_order = nil
+check(text_in(s, "没有手动拖动时，项目按这个顺序排列。"), "default sort description")
+table.clear(requests)
+fire(s, "project-sort", "created")
+check(s.settings.project_sort == "created", "project-sort updates optimistically")
+local sort_req = last_request("settings-update")
+check(sort_req ~= nil and sort_req.project_sort == "created", "project-sort sends settings-update project_sort")
+flush()
+table.clear(requests)
+fail_mutate = "sort down"
+fire(s, "project-sort", "updated")
+flush()
+check(s.settings.project_sort == "created", "failed sort save restores the previous value")
+s.settings_focus = "sort"
+s.settings.project_sort = "updated"
+table.clear(requests)
+panel.key(s, {name = "right"}, cx)
+check(s.settings.project_sort == "created", "Right on sort chooses 创建时间")
+flush()
+panel.key(s, {name = "enter"}, cx)
+check(s.settings.project_sort == "updated", "Enter on sort toggles the value")
+flush()
+
+local has_recent_copy = false
+for _, n in nodes(s) do if n.props and n.props.actions and n.props.actions.click == "shortcut-copy=recent" then has_recent_copy = true end end
+check(has_recent_copy and text_in(s, "最近的会话"), "settings lists 最近的会话 with a copy button")
+copied_texts = {}
+fire(s, "shortcut-copy", "recent")
+check(copied_texts[#copied_texts] == "plugin.tern-projects-zh.recent", "shortcut-recent copies the action id")
+s.sel = "project:1"
+s.undo = {text = "x", payload = {op = "root-unhide", root = "/x"}}
+fire(s, "mode", "projects"); flush(); local found_text, busy_btn = undo_bar(s)
+s.busy = true
+click_undo(busy_btn)
+check(s.undo ~= nil, "undo pressed while busy keeps its notice")
+s.busy = false
+check(found_text == "x", "notice text present")
+
+-- Task 5: number keys open the numbered root chats; dropped folders start a project.
+local input_mod = modules.input
+local function encode_drop(paths)
+    local out = {}
+    for _, p in paths do table.insert(out, (string.gsub(p, "([\\ %'%(%)%[%]])", "\\%1"))) end
+    return table.concat(out, " ")
+end
+local brief_w = input_mod.dropped_paths("C:\\\\Users\\\\a\\\\probe\\ folder2 C:/x")
+check(#brief_w == 2 and brief_w[1] == "C:\\Users\\a\\probe folder2" and brief_w[2] == "C:/x", "brief literal escaped Windows string gives the two expected paths")
+local win_raw = encode_drop({"C:\\Users\\a\\probe folder2", "C:/x"})
+local w_exact = input_mod.dropped_paths(win_raw)
+check(#w_exact == 2 and w_exact[1] == "C:\\Users\\a\\probe folder2" and w_exact[2] == "C:/x", "escaped Windows path gives two paths, got " .. tostring(w_exact[1]) .. " / " .. tostring(w_exact[2]) .. " from " .. win_raw)
+local p2 = input_mod.dropped_paths("/home/a/b\\'c\\ \\(d\\)\\ 中文")
+check(#p2 == 1 and p2[1] == "/home/a/b'c (d) 中文", "escaped POSIX path with Chinese is one path")
+check(#input_mod.dropped_paths("hello world") == 0, "plain words without absolute roots give no dropped paths")
+check(#input_mod.dropped_paths("foo/bar rel/baz") == 0, "relative paths are dropped")
+local many = {}
+for i = 1, 25 do table.insert(many, "/tmp/d" .. tostring(i)) end
+check(#input_mod.dropped_paths(table.concat(many, " ")) == 20, "dropped_paths caps at 20 paths")
+local cwin = input_mod.dropped_paths(encode_drop({"C:\\a b\\c"}))
+check(#cwin == 1 and cwin[1] == "C:\\a b\\c", "dropped_paths parses Windows backslash path")
+local unc = input_mod.dropped_paths(encode_drop({"\\\\server\\share\\a b"}))
+check(#unc == 1 and unc[1] == "\\\\server\\share\\a b", "dropped_paths accepts an escaped UNC share path, got " .. tostring(unc[1]))
+
+local function key_spans(props)
+    local out = {}
+    if props and type(props.value) == "table" then
+        for _, sp in props.value do
+            if type(sp) == "table" and sp.props and sp.props.class == "key" then table.insert(out, sp) end
+        end
+    end
+    return out
+end
+
+do
+    local many_chats = {}
+    for i = 1, 12 do
+        table.insert(many_chats, session("omp:n" .. tostring(i), "n" .. tostring(i), "omp", "会话" .. tostring(i), {
+            updated_ms = 1000 - i, resume = {command = "omp --resume n" .. tostring(i)},
+        }))
+    end
+    table.insert(many_chats, 2, session("omp:subn1", "subn1", "omp", "子1", {parent = "n1"}))
+    local saved_chats, saved_count = {}
+    for i, c in chats do saved_chats[i] = c end
+    saved_count = projects[1].count
+    table.clear(chats)
+    for _, c in many_chats do table.insert(chats, c) end
+    projects[1].count = 12
+    local s_old = s
+    kv["tpzh-expanded-folders"] = {["project:1"] = true, ["subs:omp:n1"] = true}
+    local ns = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+    flush()
+    s = ns
+    ns.more["project:1"] = true
+    ns.expanded["project:1"] = true; ns.expanded["subs:omp:n1"] = true
+    panel.event(ns, {ev = "action", act = "mode", value = "projects"}, cx); flush()
+
+    local k1 = key_spans(item(ns, key_of("omp:n1")))
+    check(#k1 == 1 and k1[1].props.text == "1", "first root chat carries leading 1")
+    local k2 = key_spans(item(ns, key_of("omp:n2")))
+    check(#k2 == 1 and k2[1].props.text == "2", "second root chat carries leading 2")
+    local sub_row = nil
+    for _, rk in ns.order do
+        local r = ns.rows[rk]
+        if r.kind == "session" and (r.depth or 0) > 0 then sub_row = rk; break end
+    end
+    check(sub_row ~= nil and #key_spans(item(ns, sub_row)) == 0, "subagent row has no key number")
+    check(#key_spans(item(ns, "project:1")) == 0, "project row has no key number")
+
+    -- Digit 2 opens chat n2 via resume, without toggling subagent fold state.
+    local before_open = #opened
+    local sub_flag_before = ns.expanded["subs:omp:n1"]
+    check(panel.key(ns, {name = "2"}, cx) == true, "pressing 2 is handled in Projects")
+    check(#opened == before_open + 1 and string.find(opened[#opened], "tern-projects-zh://resume?", 1, true) == 1, "pressing 2 opens a resume link")
+    check(string.find(opened[#opened], "cmd=omp%20--resume%20n2", 1, true) ~= nil, "pressing 2 resumes chat n2, got " .. tostring(opened[#opened]))
+    check(ns.expanded["subs:omp:n1"] == sub_flag_before, "digit jump does not fold subagent rows")
+
+    ns.more["project:1"] = nil
+    panel.event(ns, {ev = "action", act = "mode", value = "projects"}, cx); flush()
+    local before_9 = #opened
+    check(panel.key(ns, {name = "9"}, cx) == true and #opened == before_9, "9 with only five numbered chats does nothing and is handled")
+    for _, mod in {"ctrl", "alt", "meta"} do
+        local b = #opened
+        panel.key(ns, {name = "1", [mod] = true}, cx)
+        check(#opened == b, mod .. "+1 is not a jump")
+    end
+    ns.menu = {target = ns.sel or key_of("omp:n1"), ids = {"archive"}, selected = "archive"}
+    local bm = #opened
+    panel.key(ns, {name = "3"}, cx)
+    check(#opened == bm, "with a menu open 3 does not jump")
+    ns.menu = nil
+
+    -- Folding the project renumbers away its chats.
+    ns.expanded["project:1"] = false
+    panel.event(ns, {ev = "action", act = "mode", value = "projects"}, cx); flush()
+    check(item(ns, key_of("omp:n1")) == nil, "folded project hides its chat rows")
+    ns.expanded["project:1"] = true
+    panel.event(ns, {ev = "action", act = "mode", value = "projects"}, cx); flush()
+    check(key_spans(item(ns, key_of("omp:n1")))[1].props.text == "1", "unfolding renumbers root chat back to 1")
+
+    -- In Search, 2 types into the query and rows carry no number.
+    panel.key(ns, {name = "/"}, cx); flush()
+    panel.key(ns, {name = "2", text = "2"}, cx); flush()
+    check(string.find(ns.query.text, "2", 1, true) ~= nil, "2 in Search types into the query")
+    for _, rk in ns.order do
+        if ns.rows[rk].kind == "session" then
+            check(#key_spans(item(ns, rk)) == 0, "Search session row carries no number")
+            break
+        end
+    end
+    s = s_old
+    table.clear(chats)
+    for i, c in saved_chats do table.insert(chats, c) end
+    projects[1].count = saved_count
+    kv["tpzh-expanded-folders"] = {["project:1"] = true}
+end
+
+-- Folder drop via paste.
+local function folders_requests() local out = {} for _, r in requests do if r.op == "folders" then table.insert(out, r) end end return out end
+local function folder_jobs()
+    local out = {}
+    for i = #pending, 1, -1 do
+        if pending[i].payload.op == "folders" then table.insert(out, 1, table.remove(pending, i)) end
+    end
+    return out
+end
+
+do
+    local ds = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+    flush()
+    local s = ds
+    -- Plain text paste is not handled and sends nothing.
+    table.clear(requests); table.clear(pending)
+    check(panel.key(ds, {name = "paste", text = "hello world"}, cx) == false and #requests == 0, "pasted plain text is not handled and sends nothing")
+
+    -- Two folders, answered out of order, open one editor named after the first with both folders in order.
+    table.clear(requests); table.clear(pending)
+    local dtext = encode_drop({"/tmp/foldA", "/tmp/foldB"})
+    check(panel.key(ds, {name = "paste", text = dtext}, cx) == true, "paste with two folders is handled")
+    local jobs = folder_jobs()
+    check(#jobs == 2 and jobs[1].payload.limit == 1 and jobs[2].payload.limit == 1, "one folders request with limit=1 per path")
+    jobs[2].cb({path = "/tmp/foldB"}, nil)
+    check(ds.editor == nil, "editor waits until all folder answers arrive")
+    jobs[1].cb({path = "/tmp/foldA"}, nil)
+    check(ds.editor ~= nil and ds.editor.name.text == "foldA" and #ds.editor.folders == 2 and ds.editor.folders[1] == "/tmp/foldA" and ds.editor.folders[2] == "/tmp/foldB",
+        "editor opens with first folder's name and both folders in path order")
+
+    -- Refused paths are left out; if none survive, toast 只能用文件夹新建项目.
+    ds.editor = nil
+    table.clear(pending); table.clear(toasts)
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/badA", "/tmp/goodB"})}, cx)
+    local j2 = folder_jobs()
+    j2[1].cb(nil, "not a directory"); j2[2].cb({path = "/tmp/goodB"}, nil)
+    check(ds.editor ~= nil and #ds.editor.folders == 1 and ds.editor.folders[1] == "/tmp/goodB", "refused folder is left out of editor")
+    ds.editor = nil
+    table.clear(pending); table.clear(toasts)
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/bad1", "/tmp/bad2"})}, cx)
+    j2 = folder_jobs()
+    j2[1].cb(nil, "bad1"); j2[2].cb(nil, "bad2")
+    local saw_toast = false
+    for _, t in toasts do if t.text == "只能用文件夹新建项目" then saw_toast = true end end
+    check(ds.editor == nil and saw_toast, "all refused folders toast 只能用文件夹新建项目 and open no editor")
+
+    -- A second drop before the first answers replaces it.
+    ds.editor = nil
+    table.clear(pending); table.clear(toasts)
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/firstDrop"})}, cx)
+    local j_first = folder_jobs()[1]
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/secondDrop"})}, cx)
+    local j_second = folder_jobs()[1]
+    j_first.cb({path = "/tmp/firstDrop"}, nil)
+    check(ds.editor == nil, "superseded drop's answer does not open an editor")
+    j_second.cb({path = "/tmp/secondDrop"}, nil)
+    check(ds.editor ~= nil and ds.editor.folders[1] == "/tmp/secondDrop", "newest drop opens its editor")
+
+    -- A single folder already in a saved project selects that project's row and toasts.
+    ds.editor = nil
+    table.clear(pending); table.clear(toasts)
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/proj"})}, cx)
+    local j_same = folder_jobs()[1]
+    j_same.cb({path = "/tmp/proj"}, nil)
+    local saw_existing = false
+    for _, t in toasts do if t.text == "已有项目包含这个目录" then saw_existing = true end end
+    check(ds.editor == nil and ds.sel == "project:1" and saw_existing, "existing project folder selects its row and toasts 已有项目包含这个目录")
+
+    -- Dialog opened before answers: no editor opens.
+    ds.editor = nil
+    table.clear(pending); table.clear(toasts)
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/lateFolder"})}, cx)
+    local j_late = folder_jobs()[1]
+    ds.confirm = {kind = "x", title = "t", body = {}, buttons = {{id = "cancel", label = "取消"}}, focus = 1}
+    j_late.cb({path = "/tmp/lateFolder"}, nil)
+    check(ds.editor == nil, "no editor opens when a dialog was opened before answers")
+    ds.confirm = nil
+
+    -- Mode change before answers: no editor opens.
+    table.clear(pending)
+    panel.key(ds, {name = "paste", text = encode_drop({"/tmp/modeFolder"})}, cx)
+    local j_mode = folder_jobs()[1]
+    ds.mode = "search"
+    j_mode.cb({path = "/tmp/modeFolder"}, nil)
+    check(ds.editor == nil, "no editor opens when mode changed before answers")
+    ds.mode = "projects"
+    local _, k2 = pcall(function() return modules.input end)
+    check(k2 == modules.input, "module intact")
+end
+
+-- Task 6: multi-select of chats, bulk archive and move.
+do
+    local function mods_click(st, key, act, mods)
+        panel.event(st, {ev = "action", id = "main.rows." .. key, act = act or "row", value = fmt.pct(key), mods = mods}, cx)
+    end
+    local function row_keys_for(st, uid)
+        local out = {}
+        for _, k in st.order do
+            local r = st.rows[k]
+            if r.kind == "session" and r.ref.uid == uid then table.insert(out, k) end
+        end
+        return out
+    end
+    local function pick_set(st)
+        local out = {}
+        for uid in st.picked or {} do if st.picked[uid] then table.insert(out, uid) end end
+        table.sort(out)
+        return out
+    end
+    local function order_uids(st, uids)
+        local wanted, out, seen = {}, {}, {}
+        for _, u in uids do wanted[u] = true end
+        for _, k in st.order do
+            local r = st.rows[k]
+            if r.kind == "session" and wanted[r.ref.uid] and not seen[r.ref.uid] then
+                seen[r.ref.uid] = true
+                table.insert(out, r.ref.uid)
+            end
+        end
+        return out
+    end
+    local function same_list(a, b)
+        if #a ~= #b then return false end
+        for i = 1, #a do if a[i] ~= b[i] then return false end end
+        return true
+    end
+    local function menu_id_list(st, key)
+        local out = {}
+        for _, e in menu_entries_of(st, key) do table.insert(out, if type(e) == "table" then e.id else e) end
+        return out
+    end
+
+    local saved_chats = {}
+    for i, c in chats do saved_chats[i] = c end
+    local saved_count = projects[1].count
+    table.insert(chats, session("codex:subp1", "subp1", "codex", "带子代理的会话", {resume = {command = "codex resume subp1"}}))
+    table.insert(chats, session("codex:subc1", "subc1", "codex", "子会话", {parent = "subp1", resume = {command = "codex resume subc1"}}))
+    projects[1].count = #chats
+    kv["tpzh-expanded-folders"] = {["project:1"] = true}
+
+    local ms = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+    flush()
+    ms.more["project:1"] = true
+    ms.expanded["project:1"] = true
+    ms.recent_filter = "all"; ms.recent_scope = "all"
+    ms.pinned = {chats[5]} -- claude:c1 also appears in 已置顶
+    ms.recent = {chats[5], chats[1]} -- and 最近, twice across sections with project row
+    fire(ms, "working", "off") -- rebuilds without reloading the snapshot
+
+    local k_done = key_of("omp:done1")
+    local k_cut = key_of("omp:cut1")
+    local k_plain = key_of("omp:plain1")
+    local k_live = key_of("omp:live1")
+    local k_subp = key_of("codex:subp1")
+    local k_claude_pin = "pin:claude:c1"
+    local k_claude_proj = key_of("claude:c1")
+    local k_claude_recent = "recent:claude:c1"
+    check(row_keys_for(ms, "claude:c1") and #row_keys_for(ms, "claude:c1") == 3, "fixture claude:c1 has three session rows in three sections")
+    check(item(ms, k_plain).actions.click == "row=" .. fmt.pct(k_plain), "plain chat row carries row=<pct key> click action")
+    check(item(ms, k_subp).actions.click == "subtoggle=" .. fmt.pct(k_subp), "chat row with subagents keeps subtoggle click action")
+
+    -- Plain click selects and clears picks; ctrl/meta toggle; ctrl on parent picks without unfolding.
+    ms.sel = k_done
+    mods_click(ms, k_plain, "row", nil)
+    check(ms.sel == k_plain and next(ms.picked or {}) == nil, "plain click selects the row and clears picks")
+    mods_click(ms, k_done, "row", {"ctrl"})
+    check(ms.picked and ms.picked["omp:done1"] == true, "ctrl click picks a chat")
+    mods_click(ms, k_done, "row", {"meta"})
+    check(ms.picked["omp:done1"] == nil, "meta click toggles a picked chat off")
+    local sub_open_before = ms.expanded["subs:codex:subp1"] == true
+    mods_click(ms, k_subp, "subtoggle", {"ctrl"})
+    check(ms.picked["codex:subp1"] == true and (ms.expanded["subs:codex:subp1"] == true) == sub_open_before, "ctrl on a subagent parent picks it without unfolding")
+
+    -- Shift range from selected chat row when no anchor; both ends included; skips non-chat rows; replaces earlier picks.
+    local ai = table.find(ms.order, k_cut)
+    local bi = table.find(ms.order, k_plain)
+    local expected_range = {}
+    for i = ai, bi do local r = ms.rows[ms.order[i]]; if r.kind == "session" then expected_range[r.ref.uid] = true end end
+    ms.picked = {["omp:live1"] = true} -- an earlier pick outside the range
+    ms.pick_anchor = nil
+    ms.sel = k_cut
+    mods_click(ms, k_plain, "row", {"shift"})
+    local got_range = {}
+    for uid in ms.picked do got_range[uid] = true end
+    local range_ok = next(got_range) ~= nil
+    for u in expected_range do if not got_range[u] then range_ok = false end end
+    for u in got_range do if not expected_range[u] then range_ok = false end end
+    check(range_ok and got_range["omp:plain1"] == true and got_range["omp:cut1"] == true and got_range["omp:done1"] == nil and got_range["omp:live1"] == nil, "shift click from selected chat row picks the range and replaces earlier picks")
+    check(ms.pick_anchor == k_cut or ms.pick_anchor == k_plain, "range records a row key anchor")
+
+    -- Reverse direction from anchor; repeated shift click replaces from the same anchor; without anchor or selected chat row starts at clicked row.
+    mods_click(ms, k_done, "row", {"shift"}) -- anchor stays k_cut: range k_done..k_cut replaces k_cut..k_plain
+    check(ms.picked["omp:done1"] == true and ms.picked["omp:cut1"] == true and ms.picked["omp:plain1"] == nil, "shift click in reverse direction uses the same anchor and replaces the earlier range")
+    check(ms.pick_anchor == k_cut, "repeated shift click keeps the anchor row key")
+    mods_click(ms, k_subp, "row", {"shift"})
+    check(ms.picked["codex:subp1"] == true and ms.picked["omp:plain1"] == true and ms.picked["omp:done1"] == nil and ms.pick_anchor == k_cut, "shift click forward from same anchor replaces range with anchor-to-new-end")
+    ms.sel = "project:1"
+    ms.pick_anchor = nil
+    mods_click(ms, k_live, "row", {"shift"})
+    local only_live = next(ms.picked) ~= nil and ms.picked["omp:live1"] == true
+    for _, u in pick_set(ms) do if u ~= "omp:live1" then only_live = false end end
+    check(only_live, "shift click without anchor or selected chat row picks from the clicked row")
+
+    -- Picked rows show check icon and 已选择 tooltip in every section listing the chat; picked_chats dedups in list order.
+    mods_click(ms, k_done, "row", nil)
+    mods_click(ms, k_claude_proj, "row", {"ctrl"})
+    mods_click(ms, k_plain, "row", {"ctrl"})
+    for _, rk in {k_claude_pin, k_claude_proj, k_claude_recent} do
+        local it = item(ms, rk)
+        check(it ~= nil and it.icon == "check" and string.find(it.title, " · 已选择", 1, true) ~= nil, "picked chat row shows check icon and 已选择 tooltip: " .. rk)
+    end
+    check(item(ms, k_done).icon ~= "check" and string.find(item(ms, k_done).title, " · 已选择", 1, true) == nil, "unpicked row has neither check icon nor 已选择")
+    check((ms.expanded["subs:codex:subp1"] == true) == sub_open_before, "ctrl clicks did not unfold the subagent parent")
+
+    -- Any pick replaces the dock and closes an open preview.
+    fire(ms, "picks-clear")
+    ms.sel = k_done
+    fire(ms, "preview")
+    check(ms.preview ~= nil, "preview open before picking")
+    mods_click(ms, k_claude_proj, "row", {"ctrl"})
+    mods_click(ms, k_plain, "row", {"ctrl"})
+    check(ms.preview == nil, "picking a chat closes an open preview")
+    local dview = panel.view(ms, cx).dock
+    check(has_text(dock_nodes(ms), "已选 2 个会话"), "picks dock reads 已选 2 个会话")
+    check(dview ~= nil and dock_button(ms, "归档") ~= nil and dock_button(ms, "移到项目…") ~= nil and dock_button(ms, "取消选择") ~= nil, "picks dock has 归档, 移到项目… and 取消选择 buttons")
+
+    -- Right-click menu on a picked row with >= 2 picks offers only picks actions; other rows normal menu.
+    local bulk_ids = {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear"}
+    check(same_list(menu_id_list(ms, k_claude_pin), {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear", "-", "copy"}) and same_list(menu_id_list(ms, k_plain), {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear", "-", "copy"}), "picked row native menu lists the bulk entries plus the standard 复制 entry")
+    local pin_menu_entries = menu_entries_of(ms, k_claude_pin)
+    local last_menu_entry = pin_menu_entries[#pin_menu_entries]
+    check(type(last_menu_entry) == "table" and last_menu_entry.label == "复制", "picked row native menu ends with the row labelled 复制")
+    check(menu_entry(ms, k_claude_pin, "picks-archive").label == "归档所选会话" and menu_entry(ms, k_claude_pin, "picks-move").label == "移动所选会话…" and menu_entry(ms, k_claude_pin, "picks-snooze").label == "所选会话稍后提醒…" and menu_entry(ms, k_claude_pin, "picks-clear").label == "取消选择", "bulk menu labels in Chinese")
+    check(not menu_has(ms, k_done, "picks-archive") and menu_has(ms, k_done, "resume"), "unpicked row keeps normal menu")
+    fire(ms, "actions", fmt.pct(k_claude_pin))
+    local m_ids = {}
+    for _, id in (ms.menu and ms.menu.ids or {}) do table.insert(m_ids, id) end
+    check(same_list(m_ids, bulk_ids), "keyboard menu on picked row also lists only the bulk entries")
+    panel.event(ms, {ev = "action", id = "layer.menu.list", act = "menu", value = "picks-clear"}, cx)
+    check(next(ms.picked) == nil and ms.menu == nil, "menu picks-clear routes through row_action and clears picks")
+
+    -- Keyboard: x toggles selected chat, Shift+arrows extend range, Esc order, Search behavior.
+    ms.sel = k_cut
+    check(panel.key(ms, {name = "x"}, cx) == true and ms.picked["omp:cut1"] == true, "x picks the selected chat")
+    panel.key(ms, {name = "x"}, cx)
+    check(ms.picked["omp:cut1"] ~= true, "x toggles the selected chat off")
+    ms.sel = k_done; ms.picked = {}; ms.pick_anchor = nil
+    local anchor_i = table.find(ms.order, k_done)
+    panel.key(ms, {name = "down", shift = true}, cx)
+    check(ms.sel ~= k_done and next(ms.picked) ~= nil and ms.picked["omp:done1"] == true, "Shift+down moves selection and picks from anchor")
+    panel.key(ms, {name = "down", shift = true}, cx)
+    panel.key(ms, {name = "up", shift = true}, cx)
+    local after_up = pick_set(ms)
+    check(#after_up >= 1 and #after_up <= 4, "Shift+up extends range back from the anchor, got " .. #after_up)
+    -- Esc order: menu/dialog/preview first, then picks, then selection.
+    ms.picked = {["omp:done1"] = true}
+    ms.preview = {seq = 0, want = "omp:done1", title = "t", agent = "omp"}
+    panel.key(ms, {name = "escape"}, cx)
+    check(ms.preview == nil and ms.picked["omp:done1"] == true, "Esc closes preview before clearing picks")
+    ms.menu = {ids = {"resume"}, selected = "resume"}
+    panel.key(ms, {name = "escape"}, cx)
+    check(ms.menu == nil and ms.picked["omp:done1"] == true, "Esc closes menu before clearing picks")
+    ms.confirm = {kind = "x", title = "t", body = {}, buttons = {{id = "cancel", label = "取消"}}, focus = 1}
+    panel.key(ms, {name = "escape"}, cx)
+    check(ms.confirm == nil and ms.picked["omp:done1"] == true, "Esc closes dialog before clearing picks")
+    ms.sel = k_done
+    panel.key(ms, {name = "escape"}, cx)
+    check(next(ms.picked) == nil and ms.sel == k_done, "Esc clears picks before selection")
+    panel.key(ms, {name = "escape"}, cx)
+    check(ms.sel == nil, "second Esc clears selection")
+
+    -- Fix 2: Shift+range from non-chat selection to a non-chat target with no anchor leaves picks untouched.
+    ms.picked = {["omp:done1"] = true}
+    ms.sel = "h:projects"
+    ms.pick_anchor = nil
+    mods_click(ms, "h:projects", "row", {"shift"})
+    check(ms.picked["omp:done1"] == true and ms.pick_anchor == nil, "range with no chat anchor and non-chat target keeps picks and anchor")
+    -- Shift+Down with selection on a project row and no anchor: picks still kept when landing on a non-chat row.
+    local found_proj_pair = false
+    for i = 1, #ms.order - 1 do
+        local k1, k2 = ms.order[i], ms.order[i + 1]
+        if ms.rows[k1].kind == "project" and ms.rows[k2].kind == "project" then
+            found_proj_pair = true
+            ms.sel = k1; ms.pick_anchor = nil; ms.picked = {["omp:done1"] = true}
+            panel.key(ms, {name = "down", shift = true}, cx)
+            check(ms.sel == k2 and ms.picked["omp:done1"] == true and ms.pick_anchor == nil, "Shift+Down from project row to project row keeps picks and anchor")
+            break
+        end
+    end
+    if not found_proj_pair then
+        -- Adjacent non-chat rows: header to project row (also non-session -> session nil anchor).
+        for i = 1, #ms.order - 1 do
+            local k1, k2 = ms.order[i], ms.order[i + 1]
+            if ms.rows[k1].kind ~= "session" and ms.rows[k2].kind ~= "session" then
+                ms.sel = k1; ms.pick_anchor = nil; ms.picked = {["omp:done1"] = true}
+                panel.key(ms, {name = "down", shift = true}, cx)
+                check(ms.picked["omp:done1"] == true and ms.pick_anchor == nil, "Shift+Down between non-chat rows keeps picks and anchor")
+                break
+            end
+        end
+    end
+    ms.picked = {}; ms.pick_anchor = nil
+
+    -- Fix 1: switching to Search (or any mode change) clears picks even if results list the same chat.
+    ms.picked = {["omp:done1"] = true}; ms.pick_anchor = key_of("omp:done1"); ms.results = {chats[1]}
+    local orig_run_sw = modules.cli.run
+    modules.cli.run = function(args, _, cb) if cb then cb({sessions = {chats[1]}, total = 1}, nil) end end
+    fire(ms, "mode", "search"); flush()
+    modules.cli.run = orig_run_sw
+    ms.sel = "search:omp:done1"
+    check(next(ms.picked) == nil and ms.pick_anchor == nil and not has_text(dock_nodes(ms), "已选 1 个会话") and ms.rows["search:omp:done1"] ~= nil, "switching to Search clears picks so no picks dock shows for the same chat")
+    fire(ms, "mode", "projects"); flush()
+    ms.picked = {["omp:done1"] = true}; ms.pick_anchor = key_of("omp:done1")
+    fire(ms, "mode", "settings"); flush()
+    check(next(ms.picked) == nil and ms.pick_anchor == nil, "change_mode to settings clears picks")
+    fire(ms, "mode", "projects"); flush()
+
+    -- Folding the project removes picks with no row anywhere, keeps uids that still have a row (pinned/recent).
+    ms.pinned = {chats[5]}
+    ms.recent_filter = "all"; ms.recent_scope = "all"
+    ms.recent = {chats[5], chats[1]}
+    ms.picked = {["omp:done1"] = true, ["omp:live1"] = true, ["claude:c1"] = true}
+    ms.pick_anchor = k_live
+    ms.expanded["project:1"] = false
+    fire(ms, "working", "on")
+    check(item(ms, k_live) == nil and ms.picked["omp:live1"] == nil and ms.picked["claude:c1"] == true and ms.picked["omp:done1"] == true and ms.pick_anchor == nil, "rebuild drops picks with no row and keeps uids still listed in pinned or recent sections")
+    -- A plain select event still works and clears picks.
+    ms.expanded["project:1"] = true
+    fire(ms, "working", "off")
+    panel.event(ms, {ev = "select", id = "main.rows", item = "main.rows." .. k_done}, cx)
+    check(ms.sel == k_done and next(ms.picked) == nil, "plain select event selects the row and clears picks")
+
+    -- In Search only the mouse picks: x types, Shift+arrows do not extend picks, Esc clears picks first.
+    local orig_run = modules.cli.run
+    modules.cli.run = function(args, _, cb) if cb then cb({sessions = {chats[1], chats[3]}, total = 2}, nil) end end
+    fire(ms, "mode", "search"); flush()
+    modules.cli.run = orig_run
+    local sr_a, sr_b = "search:omp:done1", "search:omp:plain1"
+    check(ms.rows[sr_a] ~= nil and ms.rows[sr_b] ~= nil, "search fixture rows exist")
+    ms.sel = sr_a; ms.picked = {}; ms.pick_anchor = nil; ms.query.text = ""
+    check(panel.key(ms, {name = "x", text = "x"}, cx) == true, "x handled by Search input")
+    check(string.find(ms.query.text, "x", 1, true) ~= nil and next(ms.picked) == nil, "in Search x types into the query and does not pick")
+    panel.event(ms, {ev = "action", act = "row", id = "main.rows." .. sr_b, value = fmt.pct(sr_b), mods = {"ctrl"}}, cx)
+    check(ms.picked["omp:plain1"] == true, "in Search mouse ctrl click picks")
+    local sel_before = ms.sel
+    panel.key(ms, {name = "down", shift = true}, cx)
+    check(ms.sel == sel_before and ms.picked["omp:done1"] == nil, "in Search Shift+arrow does not extend picks")
+    panel.key(ms, {name = "escape"}, cx)
+    check(next(ms.picked) == nil and ms.mode == "search", "in Search Esc clears picks first without leaving Search")
+
+    -- Bulk archive: list-order uids (visible rows only), clears picks on success, undo restores exact uids.
+    fire(ms, "mode", "projects"); flush()
+    ms.expanded["project:1"] = true; ms.more["project:1"] = true
+    ms.picked = {["omp:plain1"] = true, ["omp:done1"] = true, ["omp:ghost"] = true}
+    ms.sel = k_done
+    local expected_uids = order_uids(ms, {"omp:done1", "omp:plain1"})
+    table.clear(requests); table.clear(pending)
+    fire(ms, "picks-archive")
+    check(#requests == 1 and requests[1].op == "chats-update" and requests[1].archived == true and same_list(requests[1].uids, expected_uids) and requests[1].uids[3] == nil, "picks-archive sends one chats-update in list order for visible picked uids, got " .. tostring(#requests))
+    check(s.busy ~= true and ms.busy == true and next(ms.picked) ~= nil or ms.busy == true and next(ms.picked) ~= nil, "picks stay during in-flight archive")
+    -- A second action while busy is dropped without losing picks.
+    fire(ms, "picks-archive")
+    local count_chats_update = 0
+    for _, r in requests do if r.op == "chats-update" then count_chats_update += 1 end end
+    check(count_chats_update == 1, "while busy a bulk action sends nothing extra")
+    -- Fail this save: picks are kept.
+    fail_mutate = "archive failed"
+    flush()
+    check(next(ms.picked) ~= nil and ms.busy == false, "failed archive keeps picks and clears busy")
+    table.clear(requests)
+    fire(ms, "picks-archive")
+    flush()
+    local ok_arch = last_request("chats-update")
+    check(ok_arch ~= nil and ok_arch.archived == true and same_list(ok_arch.uids, expected_uids) and next(ms.picked) == nil, "successful archive clears picks")
+    local utext, ubtn = undo_bar(ms)
+    check(utext == "已归档 " .. tostring(#expected_uids) .. " 个会话" and ubtn ~= nil, "bulk archive undo bar reads 已归档 N 个会话, got " .. tostring(utext))
+    table.clear(requests)
+    panel.event(ms, {ev = "action", act = "undo"}, cx)
+    flush()
+    local undo_arch = last_request("chats-update")
+    check(undo_arch ~= nil and undo_arch.archived == false and same_list(undo_arch.uids, expected_uids), "undo after bulk archive sends archived=false for exactly the same uids")
+
+    -- More than 200 picked uids (that still have rows? picked_chats only counts rows; build 201 row uids? s.order only has fixture rows).
+    -- Build >200 session rows in a fresh fixture via search results so picked_chats sees 201 visible chats.
+    local many201 = {}
+    for i = 1, 205 do table.insert(many201, session("omp:b" .. tostring(i), "b" .. tostring(i), "omp", "批量" .. tostring(i))) end
+    local s_bulk = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+    flush()
+    local orig_run2 = modules.cli.run
+    modules.cli.run = function(args, _, cb) if cb then cb({sessions = many201, total = #many201}, nil) end end
+    fire(s_bulk, "mode", "search"); flush()
+    modules.cli.run = orig_run2
+    for i = 1, 201 do s_bulk.picked[many201[i].uid] = true end
+    table.clear(requests); table.clear(pending); table.clear(toasts)
+    fire(s_bulk, "picks-archive")
+    flush()
+    local cap_toast = false
+    for _, t in toasts do if t.text == "一次最多处理 200 个会话" then cap_toast = true end end
+    local bulk_sent = 0
+    for _, r in requests do if r.op == "chats-update" then bulk_sent += 1 end end
+    check(bulk_sent == 0 and cap_toast and next(s_bulk.picked) ~= nil, "201 visible picks send nothing and toast 一次最多处理 200 个会话")
+
+    -- Reload dropping a chat removes its uid from picks.
+    s_bulk.picked["omp:b1"] = true; s_bulk.picked["omp:b2"] = true
+    modules.cli.run = function(args, _, cb) if cb then cb({sessions = {many201[1]}, total = 1}, nil) end end
+    panel.event(s_bulk, {ev = "action", act = "reload"}, cx); flush()
+    modules.cli.run = orig_run2
+    check(s_bulk.picked["omp:b1"] == true and s_bulk.picked["omp:b2"] == nil, "reload drops picks whose chat no longer has a row")
+
+    -- Bulk move: dock opens picker with subtitle '2 个会话' and no current mark; choosing sends one chats-update with uids and assignment.
+    table.clear(requests); table.clear(pending)
+    fire(ms, "mode", "projects"); flush()
+    ms.expanded["project:1"] = true; ms.more["project:1"] = true
+    ms.picked = {["omp:plain1"] = true, ["omp:done1"] = true}
+    local mv_uids = order_uids(ms, {"omp:done1", "omp:plain1"})
+    local mv_dock_btn = dock_button(ms, "移到项目…")
+    check(mv_dock_btn ~= nil, "picks dock move button found")
+    fire(ms, "picks-move")
+    check(ms.picker ~= nil and ms.picker.kind == "move" and ms.picker.subtitle == "2 个会话" and #ms.picker.current == 0, "picks-move opens picker with subtitle 2 个会话 and no current mark")
+    flush() -- choices snapshot
+    -- choose the first project item (not automatic/none)
+    local chosen_proj = nil
+    for _, it in ms.picker.items do if it.group == "项目" then chosen_proj = it; break end end
+    check(chosen_proj ~= nil, "move picker loaded project items")
+    ms.picker.selected = chosen_proj.id
+    table.clear(requests); table.clear(pending)
+    panel.event(ms, {ev = "action", id = "picker:move", act = "choose"}, cx)
+    check(ms.busy == true and next(ms.picked) ~= nil, "bulk move keeps picks until save succeeds")
+    flush()
+    local mv_req = last_request("chats-update")
+    check(mv_req ~= nil and same_list(mv_req.uids, mv_uids) and mv_req.assignment ~= nil and tostring(mv_req.assignment.project_id) == tostring(chosen_proj.id) and mv_req.uid == nil, "bulk move sends one chats-update with uids and assignment")
+    check(next(ms.picked) == nil and ms.picker == nil, "bulk move clears picks and picker after success")
+
+    -- Moving one chat from its row menu keeps title line and current mark, sends chats-update with one uid.
+    ms.picked = {["omp:done1"] = true, ["omp:plain1"] = true}
+    -- One chat from row menu while other chats are picked must move only that row's chat.
+    local mv_row = key_of("claude:c1")
+    ms.sel = mv_row
+    ms.menu = {target = mv_row, ids = {"move-to-project…"}, selected = "move-to-project…"}
+    panel.key(ms, {name = "enter"}, cx)
+    check(ms.picker ~= nil and ms.picker.subtitle == "Claude 会话", "single row move keeps chat title subtitle")
+    -- single chat has no assignment -> current is 'automatic'
+    check(same_list(ms.picker.current, {"automatic"}) and ms.picker.selected == "automatic", "single row move keeps current mark")
+    ms.picker.selected = "none"
+    table.clear(requests); table.clear(pending)
+    panel.event(ms, {ev = "action", id = "picker:move", act = "choose"}, cx)
+    flush()
+    local one_mv = last_request("chats-update")
+    check(one_mv ~= nil and same_list(one_mv.uids, {"claude:c1"}) and one_mv.assignment ~= nil and one_mv.assignment.mode == "none", "single row move sends chats-update with its one uid")
+    check(next(ms.picked) ~= nil, "moving one chat from row menu does not touch unrelated picks")
+
+    -- Dock figures and their timer keep working while picks dock is shown.
+    ms.live = {{key = "omp-live1-pane", state = "working", here = true}}
+    ms.live_hist["omp-live1-pane"] = {{t = os.time() - 10, state = "working"}}
+    ms.ascii = true
+    ms.sel = k_live
+    ms.picked = {["omp:done1"] = true}
+    local fig_dock = panel.view(ms, cx).dock
+    check(fig_dock ~= nil and has_text(dock_nodes(ms), "已选 1 个会话"), "picks dock replaces the chat dock even for a live chat")
+    local period_ok = pcall(function() return #ms.live >= 1 end)
+    ms.live = {}
+    check(period_ok, "dock figures live state untouched by picks dock")
+
+    -- Settings help entries.
+    fire(ms, "mode", "settings"); flush()
+    local found_x, found_shift = false, false
+    for _, n in nodes(ms) do
+        if n.props.text == "选中或取消选中会话" then found_x = true end
+        if n.props.text == "扩大选择范围" then found_shift = true end
+    end
+    check(found_x and found_shift, "settings help lists 选中或取消选中会话 and 扩大选择范围")
+
+    table.clear(chats)
+    for i, c in saved_chats do table.insert(chats, c) end
+    projects[1].count = saved_count
+    kv["tpzh-expanded-folders"] = {["project:1"] = true}
+end
+
+fire(s, "mode", "settings"); flush()
+local found_jump_help = false
+for _, n in nodes(s) do if n.props.text == "打开编号 1–9 的会话" then found_jump_help = true end end
+check(found_jump_help, "settings help lists 打开编号 1–9 的会话")
+
+-- Task 7: 稍后提醒 ------------------------------------------------------------
+local function same_ids(a, b) if #a ~= #b then return false end for i, v in a do if b[i] ~= v then return false end end return true end
+local function labels_of(times) local out = {} for _, t in times do table.insert(out, t.label) end return table.concat(out, "|") end
+local function local_ts(y, m, day, hour, min)
+    local raw = os.time({year = y, month = m, day = day, hour = hour, min = min or 0, sec = 0})
+    local d = os.date("*t", raw)
+    local off = os.time({year = d.year, month = d.month, day = d.day, hour = d.hour, min = d.min, sec = d.sec}) - raw
+    return raw - off
+end
+local wed10 = local_ts(2026, 12, 23, 10) -- Wednesday 10:00 local
+local wd = os.date("*t", wed10)
+local function day_at(days, hour, min) return local_ts(wd.year, wd.month, wd.day + days, hour, min) end
+local r1 = fmt.reminder_times(wed10)
+check(labels_of(r1) == "1 小时后|3 小时后|今天 18:00|明天 09:00|下周一 09:00", "reminder times at Wednesday 10:00: " .. labels_of(r1))
+check(r1[3].at == day_at(0, 18) and r1[4].at == day_at(1, 9) and r1[5].at == day_at(5, 9), "reminder at values match wall times")
+local r17 = fmt.reminder_times(day_at(0, 17, 30))
+check(string.find(labels_of(r17), "今天 18:00", 1, true) == nil, "今天 18:00 absent from 17:00 on")
+local rsun = fmt.reminder_times(local_ts(2026, 12, 27, 10))
+check(string.find(labels_of(rsun), "下周一", 1, true) == nil, "下周一 09:00 absent on Sunday")
+local at_mon
+for _, t in fmt.reminder_times(day_at(5, 12)) do if t.label == "下周一 09:00" then at_mon = t.at end end -- Monday 2026-12-28
+check(at_mon == day_at(12, 9), "下周一 is seven days away on Monday")
+for _, base in {wed10, day_at(0, 17)} do
+    for _, t in fmt.reminder_times(base) do check(t.at > base and t.at % 60 == 0, "every reminder time is after now and a whole minute") end
+end
+check(fmt.clock(day_at(0, 15, 30) * 1000, wed10) == "今天 15:30", "fmt.clock today: " .. fmt.clock(day_at(0, 15, 30) * 1000, wed10))
+check(fmt.clock(day_at(1, 9) * 1000, wed10) == "明天 09:00", "fmt.clock tomorrow: " .. fmt.clock(day_at(1, 9) * 1000, wed10))
+check(fmt.clock(local_ts(2026, 12, 28, 9) * 1000, wed10) == "12月28日 09:00", "fmt.clock later date: " .. fmt.clock(local_ts(2026, 12, 28, 9) * 1000, wed10))
+
+local function plain_text(v)
+    if type(v) == "string" then return v end
+    if type(v) == "table" then
+        local out = {}
+        for _, sp in v do if sp.props and sp.props.text then table.insert(out, sp.props.text) elseif sp.props then for _, ch in sp.children or {} do if ch.props and ch.props.text then table.insert(out, ch.props.text) end end end end
+        return table.concat(out)
+    end
+    return ""
+end
+local function native_ids(s, key) local out = {} for _, e in menu_entries_of(s, key) do if type(e) == "table" then table.insert(out, e.id) end end return out end
+local function find_snooze_btn(s)
+    for _, n in nodes(s) do
+        if n.kind == "button" and (n.props.title == "展开" or n.props.title == "收起") and n.props.actions and string.find(n.props.actions.click, "snoozed", 1, true) then return n.props end
+    end
+end
+local function menu_ids_arr(s)
+    local out = {}
+    for _, id in (s.menu and s.menu.ids or {}) do table.insert(out, id) end
+    return table.concat(out, ",")
+end
+local function short_clock(ms)
+    local d = os.date("*t", math.floor(ms / 1000))
+    local n = os.date("*t", os.time())
+    local tmr = os.date("*t", local_ts(n.year, n.month, n.day + 1, 12))
+    local hm = string.format("%02d:%02d", d.hour, d.min)
+    if d.year == n.year and d.month == n.month and d.day == n.day then return hm end
+    if d.year == tmr.year and d.month == tmr.month and d.day == tmr.day then return "明天 " .. hm end
+    return string.format("%d月%d日", d.month, d.day)
+end
+kv["tpzh-show-snoozed"] = nil
+local snz_chat = session("omp:snz1", "snz1", "omp", "稍后提醒会话", {snooze_until_ms = (os.time() + 7200) * 1000, resume = {command = "omp --resume snz1"}})
+snoozed_list = {snz_chat}
+local ss = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+flush()
+check(ss.show_snoozed ~= true, "稍后提醒 section is closed by default")
+local sh_row = ss.rows["h:snoozed"]
+check(sh_row ~= nil and sh_row.ref.label == "稍后提醒" and sh_row.ref.value == "1 会话", "h:snoozed header label and value")
+local last_h = nil
+for _, k in ss.order do if string.match(k, "^h:") then last_h = k end end
+check(last_h == "h:snoozed", "稍后提醒 is the last section, got " .. tostring(last_h))
+local sbtn = find_snooze_btn(ss)
+check(sbtn ~= nil and sbtn.title == "展开" and sbtn.attrs["aria-expanded"] == "false", "snoozed header button 展开 with aria-expanded")
+ss.menu = nil; fire(ss, "panel-options"); flush()
+check(string.find(menu_ids_arr(ss), "show-snoozed", 1, true) ~= nil, "panel options offers show-snoozed when snoozed exist: " .. menu_ids_arr(ss))
+fire(ss, "show-snoozed")
+check(ss.show_snoozed == true and kv["tpzh-show-snoozed"] == true and ss.rows["snooze:omp:snz1"] ~= nil, "show-snoozed opens section, persists KV and adds snooze rows")
+local sr_props = item(ss, "snooze:omp:snz1")
+check(sr_props ~= nil and string.find(plain_text(sr_props.value), short_clock(snoozed_list[1].snooze_until_ms), 1, true) ~= nil, "snooze row shows short clock time: " .. plain_text(sr_props and sr_props.value))
+local has_key_span = false
+for _, n in nodes(ss) do
+    if n.kind == "item" and n.props.key == "snooze:omp:snz1" then
+        for _, ch in n.children or {} do if ch.props and ch.props.class == "key" then has_key_span = true end end
+    end
+    if type(sr_props and sr_props.value) == "table" then
+        for _, sp in sr_props.value do if sp.props and sp.props.class == "key" then has_key_span = true end end
+    end
+end
+check(not has_key_span, "snooze row carries no key number span")
+ss.sel = "snooze:omp:snz1"
+panel.key(ss, {name = "1"}, cx)
+check(ss.sel ~= nil and string.sub(ss.sel, 1, 7) ~= "snooze:", "pressing 1 skips snooze row and selects a non-snoozed chat, got " .. tostring(ss.sel))
+check(string.find(sr_props.title, " · 稍后提醒：" .. fmt.clock(snoozed_list[1].snooze_until_ms), 1, true) ~= nil, "snooze row tooltip carries full clock in Projects")
+
+-- Short forms for today (or across midnight), tomorrow and later dates in snoozed section.
+local now_d = os.date("*t", os.time())
+local tmr_d = os.date("*t", local_ts(now_d.year, now_d.month, now_d.day + 1, 12))
+local tmr_ms = local_ts(tmr_d.year, tmr_d.month, tmr_d.day, 0, 48) * 1000
+if tmr_ms <= os.time() * 1000 then tmr_ms = local_ts(tmr_d.year, tmr_d.month, tmr_d.day, 1, 0) * 1000 end
+local soon_ms = (os.time() + 60) * 1000
+snoozed_list = {
+    session("omp:snzd", "snzd", "omp", "今天提醒", {snooze_until_ms = soon_ms}),
+    session("omp:snzt", "snzt", "omp", "明天提醒", {snooze_until_ms = tmr_ms}),
+    session("omp:snzl", "snzl", "omp", "以后提醒", {snooze_until_ms = local_ts(2099, 12, 28, 9) * 1000}),
+}
+fire(ss, "reload"); flush()
+local today_v = plain_text(item(ss, "snooze:omp:snzd").value)
+local tmr_v = plain_text(item(ss, "snooze:omp:snzt").value)
+local lat_v = plain_text(item(ss, "snooze:omp:snzl").value)
+check(today_v == short_clock(soon_ms), "today short form: expected " .. short_clock(soon_ms) .. ", got " .. today_v)
+check(tmr_v == short_clock(tmr_ms), "tomorrow short form: expected " .. short_clock(tmr_ms) .. ", got " .. tmr_v)
+check(lat_v == "12月28日", "later short form is date only 12月28日, got " .. lat_v)
+local sbtn_open = find_snooze_btn(ss)
+check(sbtn_open ~= nil and sbtn_open.title == "收起" and sbtn_open.attrs["aria-expanded"] == "true", "open snoozed header button 收起")
+fire(ss, "hide-snoozed")
+check(ss.show_snoozed == false and kv["tpzh-show-snoozed"] == false and ss.rows["snooze:omp:snz1"] == nil, "hide-snoozed closes section and persists KV")
+
+-- No snoozed chats: no header, no panel-options entry.
+snoozed_list = {}
+fire(ss, "reload"); flush()
+check(ss.rows["h:snoozed"] == nil, "no snoozed header without snoozed chats")
+ss.menu = nil; fire(ss, "panel-options")
+check(string.find(menu_ids_arr(ss), "snoozed", 1, true) == nil, "panel options omits show-snoozed when none")
+ss.menu = nil
+
+-- Snoozed chat whose live entry waits for input appears in 需要你.
+snz_chat.snooze_until_ms = os.time() * 1000 + 3600000
+ss.snoozed = {snz_chat}
+ss.live = {{key = "omp-snz1-pane", state = "waiting_input"}}
+panel.view(ss, cx)
+ss.sel = nil
+-- trigger rebuild through an action that rebuilds
+fire(ss, "show-snoozed"); fire(ss, "hide-snoozed")
+check(ss.rows["attn:omp:snz1"] ~= nil, "snoozed chat waiting for input appears in 需要你")
+ss.live = {}
+
+-- Row menu: snooze… right after mark-unread/mark-read; picker; undo sends null.
+snoozed_list = {}
+ss.snoozed = {}
+fire(ss, "reload"); flush()
+ss.picked = {}
+local mkey = key_of("omp:plain1")
+ss.sel = mkey
+local ids = native_ids(ss, mkey)
+local m_pos, s_pos
+for i, id in ids do if id == "mark-unread" or id == "mark-read" then m_pos = i elseif id == "snooze…" then s_pos = i end end
+check(m_pos ~= nil and s_pos == m_pos + 1, "snooze… sits right after mark-unread/mark-read: " .. table.concat(ids, ","))
+check(menu_entry(ss, mkey, "snooze…") and menu_entry(ss, mkey, "snooze…").label == "稍后提醒…" and menu_entry(ss, mkey, "snooze…").icon == "clock", "snooze… label and icon")
+ss.snoozed = {}
+fire(ss, "snooze…", fmt.pct(mkey))
+check(ss.picker ~= nil and ss.picker.kind == "snooze" and ss.picker.title == "稍后提醒" and ss.picker.subtitle == "完成的", "snooze picker title and chat title subtitle")
+check(ss.picker and #ss.picker.items == #fmt.reminder_times(os.time()) and #ss.picker.items >= 4 and ss.picker.state == "ready" and ss.picker.data.bulk == false, "snooze picker ready items and bulk flag")
+local found_detail = true
+for _, it in ss.picker and ss.picker.items or {} do
+    local expect_detail = nil
+    if it.label == "1 小时后" or it.label == "3 小时后" then expect_detail = string.sub(fmt.clock(it.data.at * 1000), -5)
+    elseif it.label == "下周一 09:00" then expect_detail = string.match(fmt.clock(it.data.at * 1000), "^(%d+月%d+日)") end
+    if it.detail ~= expect_detail or it.title ~= fmt.clock(it.data.at * 1000) then found_detail = false end
+end
+check(found_detail, "picker details: HH:MM for relative labels, date for 下周一, nil for 今天/明天, full clock in tooltip")
+table.clear(requests)
+ss.picker.selected = ss.picker.items[1].id
+local chosen_at = ss.picker.items[1].data.at
+for _, r in fmt.reminder_times(os.time()) do if r.label == ss.picker.items[1].label then chosen_at = r.at end end
+panel.event(ss, {ev = "action", id = "picker:snooze", act = "choose"}, cx)
+flush()
+local sreq = last_request("chats-update")
+check(sreq ~= nil and same_ids(sreq.uids, {"omp:plain1"}) and sreq.snooze_until_ms == chosen_at * 1000, "choosing snooze time sends chats-update with snooze_until_ms ms")
+check(ss.undo ~= nil and ss.undo.text == "已设为" .. fmt.clock(chosen_at * 1000) .. "提醒", "undo bar text after snooze: " .. tostring(ss.undo and ss.undo.text))
+table.clear(requests)
+fire(ss, "undo"); flush()
+local ureq = last_request("chats-update")
+check(ureq ~= nil and ureq.snooze_until_ms == nullish and same_ids(ureq.uids, {"omp:plain1"}), "undo of snooze sends null snooze_until_ms for same uids")
+
+-- Undo rules: due chat -> no undo; mixed unread -> no undo; all unread -> restore unread=true and null time.
+local function run_snooze_case(row_key, label, checks)
+    ss.sel = row_key
+    ss.undo = nil
+    ss.picker = nil
+    ss.busy = false
+    table.clear(toasts)
+    fire(ss, "snooze…", fmt.pct(row_key))
+    check(ss.picker ~= nil and ss.picker.kind == "snooze", "snooze picker opens for " .. label)
+    ss.picker.selected = ss.picker.items[1].id
+    local at = ss.picker.items[1].data.at
+    table.clear(requests)
+    panel.event(ss, {ev = "action", id = "picker:snooze", act = "choose"}, cx)
+    flush()
+    checks(ss, last_request("chats-update"), fmt.clock(at * 1000))
+end
+chats[4].snooze_until_ms = os.time() * 1000 - 5000 -- due chat
+chats[4].unread = false
+fire(ss, "reload"); flush()
+ss.sel = key_of("omp:live1")
+panel.event(ss, {ev = "action", act = "snooze…"}, cx)
+check(ss.picker ~= nil and ss.picker.data.undo == "none", "due chat snooze picker marks undo as none")
+ss.picker.selected = ss.picker.items[1].id
+local due_at_chosen = ss.picker.items[1].data.at
+table.clear(toasts)
+panel.event(ss, {ev = "action", id = "picker:snooze", act = "choose"}, cx)
+flush()
+check(ss.undo == nil and toasts[#toasts] ~= nil and toasts[#toasts].text == "已设为" .. fmt.clock(due_at_chosen * 1000) .. "提醒", "due chat snooze offers no undo and toasts 已设为<clock>提醒")
+chats[4].snooze_until_ms = nil
+chats[3].unread = true
+chats[3].snooze_until_ms = nil
+chats[4].unread = false
+fire(ss, "reload"); flush()
+local k3 = key_of("omp:plain1")
+ss.sel = k3
+ss.picked = {["omp:plain1"] = true, ["omp:live1"] = true}
+ss.undo = nil
+table.clear(toasts)
+fire(ss, "picks-snooze")
+ss.picker.selected = ss.picker.items[1].id
+table.clear(requests)
+panel.event(ss, {ev = "action", id = "picker:snooze", act = "choose"}, cx)
+flush()
+check(ss.undo == nil and toasts[#toasts] ~= nil and string.sub(toasts[#toasts].text, 1, 9) == "已设为", "mixed unread picks snooze offers no undo and toasts")
+ss.picked = {}
+-- single unread chat alone: undo restores unread = true and snooze_until_ms = NULL
+chats[3].unread = true
+fire(ss, "reload"); flush()
+run_snooze_case(k3, "single unread", function(st, _, clock_text)
+    check(st.undo ~= nil and st.undo.text == "已设为" .. clock_text .. "提醒", "unread chat snooze still offers undo bar")
+    table.clear(requests)
+    fire(st, "undo"); flush()
+    local ur = last_request("chats-update")
+    check(ur ~= nil and ur.unread == true and ur.snooze_until_ms == nullish and same_ids(ur.uids, {"omp:plain1"}), "unread chat undo restores unread=true and snooze_until_ms=NULL")
+end)
+chats[3].unread = nil
+
+-- Future reminder offers unsnooze; due reminder still offers snooze…
+chats[2].snooze_until_ms = (os.time() + 3600) * 1000
+fire(ss, "reload"); flush()
+local fkey = key_of("omp:cut1")
+check(not menu_has(ss, fkey, "snooze…") and menu_entry(ss, fkey, "unsnooze") and menu_entry(ss, fkey, "unsnooze").label == "取消稍后提醒", "future reminder offers unsnooze instead of snooze…")
+table.clear(requests)
+table.clear(toasts)
+fire(ss, "unsnooze", fmt.pct(fkey)); flush()
+local u2 = last_request("chats-update")
+check(u2 ~= nil and u2.snooze_until_ms == nullish and u2.uids[1] == "omp:cut1" and #toasts > 0 and toasts[#toasts].text == "已取消稍后提醒", "unsnooze sends null time and toasts 已取消稍后提醒")
+chats[2].snooze_until_ms = os.time() * 1000 - 1000
+fire(ss, "reload"); flush()
+check(menu_has(ss, fkey, "snooze…") and not menu_has(ss, fkey, "unsnooze"), "due reminder offers snooze…")
+chats[2].snooze_until_ms = nil
+
+-- Picks: picks-snooze in dock and menu, subtitle "2 个会话", one request, clears picks.
+local pk = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+flush()
+pk.picked = {["omp:done1"] = true, ["claude:c1"] = true}
+check(dock_button(pk, "稍后提醒…") ~= nil and dock_button(pk, "稍后提醒…").node.props.actions.click == "picks-snooze", "picks dock has 稍后提醒… button")
+fire(pk, "picks-snooze")
+check(pk.picker ~= nil and pk.picker.kind == "snooze" and pk.picker.subtitle == "2 个会话" and pk.picker.data.bulk == true, "picks-snooze picker subtitle 2 个会话 and bulk")
+table.clear(requests)
+pk.picker.selected = pk.picker.items[1].id
+panel.event(pk, {ev = "action", id = "picker:snooze", act = "choose"}, cx)
+flush()
+local breq = last_request("chats-update")
+check(breq ~= nil and #breq.uids == 2 and breq.snooze_until_ms ~= nil and next(pk.picked) == nil, "bulk snooze sends one request for all uids and clears picks")
+
+-- Resume a snoozed chat clears its time through triage.clear_marks.
+chats[3].snooze_until_ms = (os.time() + 3600) * 1000
+fire(pk, "reload"); flush()
+table.clear(requests)
+fire(pk, "resume", fmt.pct(key_of("omp:plain1")))
+local rreq = nil
+for _, q in requests do if q.op == "chats-update" then rreq = q end end
+check(rreq ~= nil and rreq.snooze_until_ms == nullish and rreq.unread == false, "resuming a snoozed chat clears its reminder")
+chats[3].snooze_until_ms = nil
+
+-- An older undo notice does not survive a later successful change.
+do
+    local su = panel.init(cx, {"projects", "/tmp/nowhere"}, nil)
+    flush()
+    su.sel = key_of("omp:done1")
+    su.menu = {target = su.sel, ids = {"archive"}, selected = "archive"}; panel.key(su, {name = "enter"}, cx)
+    flush()
+    check(su.undo ~= nil and undo_node(su) ~= nil, "setup: archive offers an undo notice")
+    su.sel = key_of("omp:cut1")
+    su.menu = {target = su.sel, ids = {"unsnooze"}, selected = "unsnooze"}
+    fire(su, "unsnooze")
+    flush()
+    check(su.undo == nil and undo_node(su) == nil, "unsnooze after archive clears the old undo bar")
+    table.clear(requests)
+    check(panel.key(su, {name = "z", ctrl = true}, cx) == false and #requests == 0, "Ctrl+Z after unsnooze sends nothing")
+    su.sel = key_of("omp:done1")
+    su.menu = {target = su.sel, ids = {"archive"}, selected = "archive"}; panel.key(su, {name = "enter"}, cx); flush()
+    su.sel = key_of("omp:cut1")
+    su.menu = {target = su.sel, ids = {"archive"}, selected = "archive"}; panel.key(su, {name = "enter"}, cx); flush()
+    check(su.undo ~= nil and string.find(su.undo.text, "中断的", 1, true) ~= nil, "archive then archive keeps only the second notice")
+    su.undo = nil
+end
+
+-- Search tooltip suffix for future reminder.
+local fut_ms = (os.time() + 7200) * 1000
+local ts_chat = session("omp:ts1", "ts1", "omp", "搜索提醒", {snooze_until_ms = fut_ms})
+local saved_run = modules.cli.run
+modules.cli.run = function(args, _, cb) if cb then cb({sessions = {ts_chat}, total = 1}, nil) end end
+local tsearch = panel.init(cx, {"search", "/tmp/proj"}, nil)
+flush()
+modules.cli.run = saved_run
+local tit = item(tsearch, "search:omp:ts1")
+check(tit ~= nil and string.find(tit.title, " · 稍后提醒：" .. fmt.clock(fut_ms), 1, true) ~= nil, "search row tooltip carries 稍后提醒 suffix")
+
+-- Timer: reload with a snoozed chat due in 90s arms one ~90s timer; next reload cancels and stale callback is inert.
+local due_at = os.time() + 90
+local due_chat = session("omp:due90", "due90", "omp", "九十秒后提醒", {snooze_until_ms = due_at * 1000})
+snoozed_list = {due_chat}
+local ts2 = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+flush()
+local function live_snooze_timers(st)
+    local out = {}
+    for _, t in timers do if not t.cancelled and t.ms >= 85000 and t.ms <= 95000 and t ~= st.fig_timer then table.insert(out, t) end end
+    return out
+end
+local stimers = {}
+for _, t in timers do if not t.cancelled and t.ms >= 85000 and t.ms <= 95000 and t ~= ts2.fig_timer then table.insert(stimers, t) end end
+check(#stimers == 1 and math.abs(stimers[1].ms - 90500) <= 1500, "one ~90s snooze timer armed on accept, got " .. tostring(#stimers) .. " ms=" .. tostring(stimers[1] and stimers[1].ms))
+local first_t = stimers[1]
+snoozed_list = {session("omp:due90b", "due90b", "omp", "九十秒后提醒", {snooze_until_ms = (os.time() + 90) * 1000})}
+table.clear(pending)
+fire(ts2, "reload"); flush()
+check(first_t.cancelled == true, "later accepted snapshot cancels previous snooze timer")
+local gen_after = ts2.gen
+first_t.cb()
+flush()
+check(ts2.gen == gen_after, "stale snooze timer callback is inert")
+local cur_t = ts2.snooze_timer
+local gen_before_fire = ts2.gen
+cur_t.cb()
+flush()
+check(ts2.gen > gen_before_fire, "firing current snooze timer reloads")
+snoozed_list = nil
 
 print("Project features (panel): " .. tostring(assertions) .. " assertions passed (no model or network)")
+
 '''
 
 

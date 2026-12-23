@@ -197,7 +197,16 @@
 		.sf-item-value { font-size: 12px; color: var(--t3); font-variant-numeric: tabular-nums; }
 		.sf-item.sel .sf-item-value { color: var(--t2); }
 		/* Project rows sit flush with their chevron and a semibold name; chats are regular weight and indented. */
-		.sf-item[data-role^="tern-projects.project"] .sf-item-label { font-weight: 600; }
+		/* The name is what a drag lifts. Its new-chat button takes no width until the row is hovered or
+		   selected, so long names keep the room; opacity keeps it in the accessibility tree. The row has
+		   no detail text, and Tern's empty detail box would take half the name's width. */
+		.sf-item[data-role^="tern-projects.project"] .sf-item-detail { display: none; }
+		.tp-name { display: flex; align-items: center; gap: 2px; min-width: 0; font-weight: 600; }
+		.tp-name-t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.tp-name .tp-row-new { margin-left: -24px; opacity: 0; color: var(--t2); pointer-events: none; }
+		.sf-item:hover .tp-row-new,
+		.sf-item.sel .tp-row-new,
+		.tp-row-new:focus-visible { margin-left: 0; opacity: 1; pointer-events: auto; }
 		.sf-item[data-role^="tern-projects.project"] .sf-item-ic { color: var(--t2); }
 		.sf-item[data-role^="tern-projects.project"] .sf-item-value { min-width: 0; padding: 0; border-radius: 0; background: transparent; text-align: right; }
 		.sf-item[data-role^="tern-projects.project"]::before {
@@ -283,6 +292,16 @@
 			border-radius: 2px;
 			padding: 0 1px;
 		}
+		.sf-t-key {
+			font-size: 11px;
+			font-variant-numeric: tabular-nums;
+			color: var(--t3);
+			background: var(--fill-2);
+			border-radius: var(--r-chip);
+			min-width: 14px;
+			text-align: center;
+			margin-right: 6px;
+		}
 	}
 	/* Section headings live in the list so they scroll with their rows: the name, its count, then the actions. */
 	.tp-sec-h {
@@ -327,6 +346,20 @@
 	.tp-banner-ic { display: inline-flex; padding-top: 1px; color: var(--t3); }
 	.tp-banner > .sf-text { flex: 1 1 auto; min-width: 0; padding-top: 1px; }
 	.tp-banner-a { display: flex; gap: 4px; margin: -2px -2px -2px 0; }
+	.tp-undo {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 4px 6px 4px 10px;
+		border-radius: var(--r-ctl);
+		font-size: 12px;
+		background: var(--fill-2);
+		animation: tp-rise 200ms var(--tp-ease) both;
+	}
+	.tp-undo > .tp-undo-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.tp-undo > .tp-btn { flex-shrink: 0; margin-left: auto; }
 	.tp-banner.error { background: var(--bad-tint); }
 	.tp-banner.error .tp-banner-ic { color: var(--bad-ink); }
 	.tp-banner.warning { background: var(--warn-tint); }
@@ -365,10 +398,10 @@
 	.tp-sec-t { margin: 12px 8px 0; font-size: 12px; font-weight: 600; color: var(--t2); }
 	.tp-sec-t:first-child { margin-top: 2px; }
 	.tp-card { display: flex; flex-direction: column; border-radius: var(--r-ctl); background: var(--fill-1); }
-	.tp-set { display: flex; align-items: center; gap: 12px; padding: 10px 12px; }
+	.tp-set { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; }
 	.tp-set + .tp-set { box-shadow: inset 0 1px 0 var(--l1); }
 	.tp-set.kfocus { border-radius: var(--r-ctl); box-shadow: inset 0 0 0 2px var(--accent) !important; }
-	.tp-set-l { flex: 1 1 0; min-width: 0; }
+	.tp-set-l { flex: 1 1 72px; min-width: 0; }
 	.tp-set-t { font-weight: 500; color: var(--t1); }
 	.tp-set-d { margin-top: 2px; font-size: 12px; line-height: 1.4; color: var(--t3); }
 	.tp-set-c { flex: none; display: flex; }
@@ -476,6 +509,11 @@
 	.tp-stat-l { font-size: 12px; color: var(--t3); }
 	.tp-stat-n { font-size: 12px; font-weight: 500; color: var(--t1); font-variant-numeric: tabular-nums; -stencil-text-effect: numeric; -stencil-text-duration: 320ms; -stencil-text-offset: 0 7px; }
 	.tp-stat-n.w { color: var(--warn-ink); }
+	.tp-stat-b { background: none; border: 0; padding: 1px 4px; border-radius: var(--r-chip); cursor: pointer; }
+	.tp-stat-b:hover .tp-stat-l { color: var(--t1); }
+	.tp-stat-b:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent); }
+	.tp-stat-b .sf-icon { width: 10px; height: 10px; font-size: 10px; color: var(--t3); transition: transform 160ms var(--ease); }
+	.tp-stat-b.on .sf-icon { transform: rotate(180deg); }
 
 /* Chat preview drawer: your turns right, the agent's left. */
 	[data-role="tern-projects.preview"] {
@@ -529,3 +567,4 @@
 @keyframes tp-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes tp-uncover { from { mask-position: 100% 0; } to { mask-position: 0 0; } }
 @keyframes tp-pop { from { opacity: 0; transform: scale(0.4); } to { opacity: 1; transform: none; } }
+.tn-pane.dim [data-surface="plugin.tern-projects-zh.panel"] [data-role="tern-projects.rows"] .sf-t-key { display: none; }

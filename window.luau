@@ -23,10 +23,13 @@ local DEFAULT_SHARE = 0.16 -- sidebar's share of its split; Tern sizes the first
 local ours: { [number]: number } = {}
 -- The live key last pushed to each sidebar, so polling only re-sends on a changed chat.
 local follow_sent: { [number]: string } = {}
+local follow_warned: { [number]: boolean } = {}
+local live_warned: { [number]: boolean } = {}
 -- Each tab's sidebar share as last seen. A share that moved since then is a user's drag.
 local seen_share: { [number]: number? } = {}
 -- Agent panes whose turn ended while another pane had focus: unread until the pane is focused.
-local unread: { [number]: boolean } = {}
+-- Each value names how the unseen turn ended: "done" or "failed".
+local unread: { [number]: string } = {}
 -- The sidebar is never dismissable; a closed pane comes back on the next focus.
 
 -- Look a pane up through the window's pane list: cx.session:pane(id) can return nil for a live pane.
@@ -267,12 +270,22 @@ tern.on("window_start", function(cx)
 	for _, t in cx.session:tabs() do ensure(cx, t.id) end
 end)
 
+-- Panes by last focus, newest first: the order the recent-chats picker lists them in.
+local visits: { number } = {}
+local function visit(pane: number)
+	local at = table.find(visits, pane)
+	if at then table.remove(visits, at) end
+	table.insert(visits, 1, pane)
+	visits[51] = nil
+end
+
 tern.on("focus", function(ev, cx)
 	local tab = tab_id(cx, ev.tab)
 	ensure(cx, tab)
 	remember_share(cx)
 	local p = find_pane(cx, ev.pane)
 	if p ~= nil and p.block ~= KIND and p.tab ~= nil then
+		visit(p.pane)
 		follow_chat(cx, p.tab, p.pane, true)
 	end
 	if ev.pane ~= nil and unread[ev.pane] then
@@ -290,7 +303,11 @@ end)
 tern.on("pane_closed", function(ev, _cx)
 	ours[ev.pane] = nil
 	follow_sent[ev.pane] = nil
+	follow_warned[ev.pane] = nil
+	live_warned[ev.pane] = nil
 	unread[ev.pane] = nil
+	local at = table.find(visits, ev.pane)
+	if at then table.remove(visits, at) end
 	-- The event's cx is destructed by the time the timer fires; timers get their own.
 	tern.timer(120, function(cx2: WindowCx?)
 		if cx2 == nil then return end
@@ -309,7 +326,7 @@ end)
 
 local function publish_shortcuts(cx: WindowCx, pane: number)
 	local ok, keymap = pcall(function() return cx.actions:keys() end)
-	local bindings: {[string]: {string}} = {projects = {}, search = {}, settings = {}}
+	local bindings: {[string]: {string}} = {projects = {}, search = {}, settings = {}, recent = {}}
 	if ok then
 		for chord, actions in keymap do
 			for _, id in actions do
@@ -357,8 +374,16 @@ follow_chat = function(cx: WindowCx, tab: number, pane: number?, force: boolean)
 	for _, p in cx.session:panes() do
 		if p.block == KIND and p.exited == nil and p.tab == tab then
 			if force or follow_sent[p.pane] ~= key then
-				follow_sent[p.pane] = key
-				cx.session:event(p.pane, { ev = "action", id = "main", act = "follow-chat", value = key })
+				local ok, err = pcall(function()
+					cx.session:event(p.pane, { ev = "action", id = "main", act = "follow-chat", value = key })
+				end)
+				if ok then
+					follow_sent[p.pane] = key
+					follow_warned[p.pane] = nil
+				elseif not follow_warned[p.pane] then
+					follow_warned[p.pane] = true
+					tern.log.warn("tern-projects-zh: follow-chat to pane " .. tostring(p.pane) .. " failed: " .. tostring(err))
+				end
 			end
 		end
 	end
@@ -404,12 +429,20 @@ local function publish_live(cx: WindowCx, listing: any)
 		if p.block == KIND and p.exited == nil and p.tab ~= nil then
 			local entries: { any } = {}
 			for _, e in all do
-				table.insert(entries, { key = e.key, state = e.state, here = if e.tab == p.tab then true else nil, unread = if unread[e.pane] then true else nil })
+				table.insert(entries, { key = e.key, state = e.state, here = if e.tab == p.tab then true else nil, unread = if unread[e.pane] then true else nil, failed = if unread[e.pane] == "failed" then true else nil })
 			end
 			local value = tern.json.encode(entries)
 			if live_sent[p.pane] ~= value then
-				live_sent[p.pane] = value
-				cx.session:event(p.pane, { ev = "action", id = "main", act = "live-state", value = value })
+				local ok, err = pcall(function()
+					cx.session:event(p.pane, { ev = "action", id = "main", act = "live-state", value = value })
+				end)
+				if ok then
+					live_sent[p.pane] = value
+					live_warned[p.pane] = nil
+				elseif not live_warned[p.pane] then
+					live_warned[p.pane] = true
+					tern.log.warn("tern-projects-zh: live-state to pane " .. tostring(p.pane) .. " failed: " .. tostring(err))
+				end
 			end
 		end
 	end
@@ -468,18 +501,78 @@ end)
 -- that exits or closes is no longer unread.
 tern.on("agent_finished", function(ev, cx)
 	if (ev.result == "done" or ev.result == "failed") and cx.session:focused() ~= ev.pane then
-		unread[ev.pane] = true
+		unread[ev.pane] = ev.result
 	else
 		unread[ev.pane] = nil
 	end
 	publish_again(cx)
 end)
 
+tern.command({
+	id = "recent",
+	title = "项目：最近的会话",
+	icon = "clock",
+	run = function(cx)
+		local ok, agents = pcall(function() return cx.agents:list() end)
+		if not ok then
+			cx:toast("error", "无法列出正在运行的会话")
+			return
+		end
+		local candidates: { any } = {}
+		local focused = cx.session:focused()
+		for _, a in agents :: { any } do
+			if a.state ~= "exited" and a.pane ~= focused then table.insert(candidates, a) end
+		end
+		local by_pane, ordered, used = {}, {}, {}
+		for _, a in candidates do by_pane[a.pane] = a end
+		for _, p in visits do
+			local a = by_pane[p]
+			if a ~= nil and not used[p] then table.insert(ordered, a); used[p] = true end
+		end
+		for _, a in candidates do
+			if not used[a.pane] then table.insert(ordered, a); used[a.pane] = true end
+		end
+		if #ordered == 0 then
+			cx:toast("info", "没有其他正在运行的会话")
+			return
+		end
+		local title_of, sname_of = {}, {}
+		for _, s in ((if last_listing ~= nil then last_listing.sessions else nil) or {}) :: { any } do
+			for _, t in (s.tabs or {}) :: { any } do
+				for _, b in (t.blocks or {}) :: { any } do
+					if type(b.id) == "number" then
+						title_of[b.id] = b.title
+						sname_of[b.id] = s.name
+					end
+				end
+			end
+		end
+		local items: { any } = {}
+		for i = 1, math.min(10, #ordered) do
+			local a = ordered[i]
+			local label = title_of[a.pane]
+			if type(label) ~= "string" or label == "" then label = fmt.basename(a.cwd or "") end
+			local word = "空闲"
+			if a.state == "waiting_input" then word = "等待输入"
+			elseif unread[a.pane] == "failed" and a.state ~= "working" then word = "失败"
+			elseif unread[a.pane] ~= nil then word = "未读"
+			elseif a.state == "working" then word = "工作中" end
+			local sname = sname_of[a.pane]
+			table.insert(items, { label = label, detail = if type(sname) == "string" and sname ~= "" then sname .. " · " .. word else word, icon = "terminal", pane = a.pane })
+		end
+		cx:pick({ placeholder = "最近的会话", action = "切换", icon = "clock", items = items }):next(function(item, _err, cx2)
+			if item == nil or cx2 == nil then return end
+			local fok = pcall(function() cx2.layout:focus(item.pane) end)
+			if not fok then cx2:toast("error", "无法切换到这个会话") end
+		end)
+	end,
+})
+
 -- Host-generated commands must execute only on the originating local window.
 tern.route.link(function(link: any, cx: WindowCx)
 	local route, q = string.match(link.url, "^tern%-projects%-zh://([a-z]+)%?(.*)$")
 	if route ~= "resume" and route ~= "launch" and route ~= "shortcuts" and route ~= "keyboard" and route ~= "keyconfig"
-		and route ~= "prompt" and route ~= "ask" and route ~= "interrupt" then return nil end
+		and route ~= "prompt" and route ~= "ask" and route ~= "interrupt" and route ~= "seen" then return nil end
 	if link.pane == nil then return { handled = true } end
 	local origin = find_pane(cx, link.pane)
 	if route == "shortcuts" or route == "keyboard" or route == "keyconfig" then
@@ -496,8 +589,22 @@ tern.route.link(function(link: any, cx: WindowCx)
 		end
 		return { handled = true }
 	end
-	if route == "prompt" or route == "ask" or route == "interrupt" then
+	if route == "prompt" or route == "ask" or route == "interrupt" or route == "seen" then
 		if origin == nil or origin.block ~= KIND or origin.exited ~= nil or cx.session:focused() ~= link.pane then
+			return { handled = true }
+		end
+		if route == "seen" then
+			local id = unpct(string.match(q, "id=([^&]*)") or "")
+			local changed = false
+			if id ~= "" then
+				for _, entry in live_panes do
+					if string.find(entry.key, id, 1, true) and unread[entry.pane] ~= nil then
+						unread[entry.pane] = nil
+						changed = true
+					end
+				end
+			end
+			if changed then publish_again(cx) end
 			return { handled = true }
 		end
 		if route == "prompt" then

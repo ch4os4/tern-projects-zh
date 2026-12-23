@@ -361,12 +361,17 @@ fn run_library(db_path: &Path, home: &Path) -> Result<serde_json::Value> {
             lib.update_chat(index.as_ref(), &uid, pinned, archived, assignment, title)
         }
         Request::Archived { limit, offset } => sessions::archived(db_path, &home_str, limit, offset),
-        Request::SettingsUpdate { default_harness, icon_style, pr_status } => {
-            library::Library::open(db_path)?.update_settings(default_harness, icon_style, pr_status)
+        Request::SettingsUpdate { default_harness, icon_style, pr_status, project_sort } => {
+            library::Library::open(db_path)?.update_settings(default_harness, icon_style, pr_status, project_sort)
         }
+        Request::ChatsUpdate { uids, archived, assignment, unread, snooze_until_ms } => {
+            library::Library::open(db_path)?.update_chats(&uids, archived, assignment, unread, snooze_until_ms)
+        }
+        Request::RootUnhide { root } => library::Library::open(db_path)?.unhide_root(&root),
         Request::RootHide { root } => library::Library::open(db_path)?.hide_root(&root),
         Request::RootsUnhide => library::Library::open(db_path)?.unhide_roots(),
         Request::ProjectPin { key, pinned } => library::Library::open(db_path)?.pin_project(&key, pinned),
+        Request::ProjectOrder { keys, pinned } => library::Library::open(db_path)?.order_projects(&keys, pinned),
         Request::Folders { path, cwd, offset, limit } => library::folders(&path, &cwd, home, offset, limit),
         Request::Harnesses => harnesses::list(home),
         Request::LaunchPlan { harness, project_id, cwd } => {

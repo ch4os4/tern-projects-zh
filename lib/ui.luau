@@ -13,6 +13,7 @@ export type ButtonOpts = {
 	key: string?,
 	title: string?,
 	pressed: boolean?,
+	expanded: boolean?,
 	trailing: string?, -- trailing icon, e.g. "chev"
 	grow: boolean?,
 	class: string?,
@@ -57,7 +58,7 @@ function c.icon_button(icon: string, act: string?, title: string, opts: ButtonOp
 		class = classes("tp-btn icon", o),
 		title = title,
 		aria = title,
-		attrs = {["aria-disabled"] = if o.disabled then "true" else nil},
+		attrs = {["aria-disabled"] = if o.disabled then "true" else nil, ["aria-expanded"] = if o.expanded == nil then nil else tostring(o.expanded)},
 		actions = if live then {click = act} else nil,
 	}, {ui.node("icon", {name = icon})})
 end

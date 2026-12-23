@@ -38,6 +38,19 @@ pub enum Request {
         assignment: Option<Assignment>,
         title: Option<String>,
     },
+    /// One change to 1–200 chats, applied to all of them or to none.
+    ChatsUpdate {
+        uids: Vec<String>,
+        archived: Option<bool>,
+        assignment: Option<Assignment>,
+        unread: Option<bool>,
+        #[serde(default)]
+        snooze_until_ms: Patch<Option<i64>>,
+    },
+    /// Lists one hidden folder again.
+    RootUnhide {
+        root: String,
+    },
     Archived {
         limit: i64,
         offset: i64,
@@ -48,6 +61,8 @@ pub enum Request {
         icon_style: Option<String>,
         #[serde(default)]
         pr_status: Option<bool>,
+        #[serde(default)]
+        project_sort: Option<String>,
     },
     RootHide {
         root: String,
@@ -56,6 +71,11 @@ pub enum Request {
     /// `key` is the panel's row identity: `project:<id>` or `discovered:<root>`.
     ProjectPin {
         key: String,
+        pinned: bool,
+    },
+    /// One section's rows in the order they were dragged into. Empty `keys` clears the manual order.
+    ProjectOrder {
+        keys: Vec<String>,
         pinned: bool,
     },
     Folders {
@@ -172,7 +192,7 @@ impl Library {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version < 5 {
+        if version < 6 {
             // Recheck under the write lock before initializing or migrating.
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -209,7 +229,7 @@ impl Library {
                     PRAGMA user_version=1;")?;
             } else {
                 anyhow::ensure!(
-                    (1..=5).contains(&version),
+                    (1..=6).contains(&version),
                     "unsupported library schema version {version}; library was not overwritten"
                 );
             }
@@ -257,11 +277,19 @@ impl Library {
                     PRAGMA user_version=5;",
                 )?;
             }
+            if version < 6 {
+                validate_library(&tx)?;
+                tx.execute_batch(
+                    "ALTER TABLE chat_state ADD COLUMN unread_ms INTEGER;
+                    ALTER TABLE chat_state ADD COLUMN snooze_until_ms INTEGER;
+                    PRAGMA user_version=6;",
+                )?;
+            }
             validate_library(&tx)?;
             tx.commit()?;
         } else {
             anyhow::ensure!(
-                version == 5,
+                version == 6,
                 "unsupported library schema version {version}; library was not overwritten"
             );
             validate_library(&conn)?;
@@ -328,9 +356,15 @@ impl Library {
             "malformed icon_style setting"
         );
         let pins = string_list(&self.conn, "pinned_projects")?;
+        let order = string_list(&self.conn, "project_order")?;
         let pr_status = get("pr_status")?.unwrap_or(json!(true));
         anyhow::ensure!(pr_status.is_boolean(), "malformed pr_status setting");
-        Ok(json!({"default_harness":default,"icon_style":style,"pinned_projects":pins,"pr_status":pr_status}))
+        let project_sort = get("project_sort")?.unwrap_or(json!("updated"));
+        anyhow::ensure!(
+            project_sort == "updated" || project_sort == "created",
+            "malformed project_sort setting"
+        );
+        Ok(json!({"default_harness":default,"icon_style":style,"pinned_projects":pins,"project_order":order,"pr_status":pr_status,"project_sort":project_sort}))
     }
     pub fn save_project(
         &mut self,
@@ -500,26 +534,7 @@ impl Library {
             }
             None => None,
         };
-        let assigned = match &assignment {
-            Some(a) => match a.mode.as_str() {
-                "project" => Some(id(&self
-                    .project(
-                        a.project_id
-                            .as_deref()
-                            .context("assignment requires project_id")?,
-                    )?
-                    .id)?),
-                "automatic" | "none" => {
-                    anyhow::ensure!(
-                        a.project_id.is_none(),
-                        "only project assignments accept project_id"
-                    );
-                    None
-                }
-                _ => bail!("invalid assignment mode"),
-            },
-            None => None,
-        };
+        let assigned = self.assigned_project(&assignment)?;
         let tx = self.conn.transaction()?;
         tx.execute("INSERT OR IGNORE INTO chat_state(uid) VALUES(?)", [uid])?;
         if let Some(value) = &title {
@@ -528,17 +543,9 @@ impl Library {
                 params![value.as_deref(), uid],
             )?;
         }
+        update_chat_flags(&tx, uid, archived, assignment.as_ref(), assigned)?;
         if let Some(pinned) = pinned {
             tx.execute("UPDATE chat_state SET pinned_ms=CASE WHEN ? THEN COALESCE(pinned_ms,?) ELSE NULL END WHERE uid=?", params![pinned,now_ms(),uid])?;
-        }
-        if let Some(archived) = archived {
-            tx.execute("UPDATE chat_state SET archived_ms=CASE WHEN ? THEN COALESCE(archived_ms,?) ELSE NULL END WHERE uid=?", params![archived,now_ms(),uid])?;
-        }
-        if let Some(a) = assignment {
-            tx.execute(
-                "UPDATE chat_state SET assignment=?,project_id=? WHERE uid=?",
-                params![a.mode, assigned, uid],
-            )?;
         }
         tx.commit()?;
         if let Some(value) = &title {
@@ -548,11 +555,74 @@ impl Library {
         }
         Ok(json!({"ok":true}))
     }
+    fn assigned_project(&self, assignment: &Option<Assignment>) -> Result<Option<i64>> {
+        match assignment {
+            Some(a) => match a.mode.as_str() {
+                "project" => Ok(Some(id(&self
+                    .project(
+                        a.project_id
+                            .as_deref()
+                            .context("assignment requires project_id")?,
+                    )?
+                    .id)?)),
+                "automatic" | "none" => {
+                    anyhow::ensure!(
+                        a.project_id.is_none(),
+                        "only project assignments accept project_id"
+                    );
+                    Ok(None)
+                }
+                _ => bail!("invalid assignment mode"),
+            },
+            None => Ok(None),
+        }
+    }
+    pub fn update_chats(
+        &mut self,
+        uids: &[String],
+        archived: Option<bool>,
+        assignment: Option<Assignment>,
+        unread: Option<bool>,
+        snooze: Patch<Option<i64>>,
+    ) -> Result<Value> {
+        anyhow::ensure!((1..=200).contains(&uids.len()), "uids must contain 1–200 chats");
+        anyhow::ensure!(uids.iter().all(|u| !u.is_empty()), "missing chat UID");
+        if let Patch::Present(Some(t)) = &snooze {
+            anyhow::ensure!(*t > now_ms(), "提醒时间已经过去");
+        }
+        let assigned = self.assigned_project(&assignment)?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for uid in uids {
+            tx.execute("INSERT OR IGNORE INTO chat_state(uid) VALUES(?)", [uid])?;
+            update_chat_flags(&tx, uid, archived, assignment.as_ref(), assigned)?;
+            if let Some(unread) = unread {
+                tx.execute(
+                    "UPDATE chat_state SET unread_ms=CASE WHEN ? THEN COALESCE(unread_ms,?) ELSE NULL END WHERE uid=?",
+                    params![unread, now_ms(), uid],
+                )?;
+            }
+            if let Patch::Present(time) = &snooze {
+                tx.execute(
+                    "UPDATE chat_state SET snooze_until_ms=? WHERE uid=?",
+                    params![time, uid],
+                )?;
+                if time.is_some() {
+                    tx.execute(
+                        "UPDATE chat_state SET unread_ms=NULL WHERE uid=?",
+                        [uid],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(json!({"ok":true}))
+    }
     pub fn update_settings(
         &mut self,
         default: Patch<Value>,
         style: Option<String>,
         pr_status: Option<bool>,
+        project_sort: Option<String>,
     ) -> Result<Value> {
         if let Patch::Present(v) = &default {
             validate_harness(v)?;
@@ -561,6 +631,12 @@ impl Library {
             anyhow::ensure!(
                 style == "color" || style == "monochrome",
                 "invalid icon style"
+            );
+        }
+        if let Some(sort) = &project_sort {
+            anyhow::ensure!(
+                sort == "updated" || sort == "created",
+                "invalid project sort"
             );
         }
         let tx = self.conn.transaction()?;
@@ -572,6 +648,9 @@ impl Library {
         }
         if let Some(flag) = pr_status {
             tx.execute("INSERT INTO settings(key,value) VALUES('pr_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [json!(flag).to_string()])?;
+        }
+        if let Some(sort) = project_sort {
+            tx.execute("INSERT INTO settings(key,value) VALUES('project_sort',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [json!(sort).to_string()])?;
         }
         tx.commit()?;
         Ok(json!({"settings":self.settings()?}))
@@ -591,16 +670,21 @@ impl Library {
         tx.commit()?;
         Ok(json!({"hidden": list.len()}))
     }
+    pub fn unhide_root(&mut self, root: &str) -> Result<Value> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut list = string_list(&tx, "hidden_roots")?;
+        list.retain(|r| r != root);
+        save_string_list(&tx, "hidden_roots", &list)?;
+        tx.commit()?;
+        Ok(json!({"hidden": list.len()}))
+    }
     pub fn unhide_roots(&mut self) -> Result<Value> {
         self.conn.execute("DELETE FROM settings WHERE key='hidden_roots'", [])?;
         Ok(json!({"hidden": 0}))
     }
     /// Pins a project row to the top of the list, the newest pin first.
     pub fn pin_project(&mut self, key: &str, pinned: bool) -> Result<Value> {
-        anyhow::ensure!(
-            key.starts_with("project:") || key.starts_with("discovered:"),
-            "invalid project key"
-        );
+        anyhow::ensure!(is_project_key(key), "invalid project key");
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut list = string_list(&tx, "pinned_projects")?;
         list.retain(|k| k != key);
@@ -611,9 +695,35 @@ impl Library {
         tx.commit()?;
         Ok(json!({"settings":self.settings()?}))
     }
+    /// Saves a manual row order. Saved keys the panel did not list (hidden, ignored or missing
+    /// folders) keep their slots. Pinned rows reorder `pinned_projects` itself, which this never
+    /// adds to: a stale panel cannot bring back a removed pin.
+    pub fn order_projects(&mut self, keys: &[String], pinned: bool) -> Result<Value> {
+        anyhow::ensure!(keys.iter().all(|k| is_project_key(k)), "invalid project key");
+        let setting = if pinned { "pinned_projects" } else { "project_order" };
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = string_list(&tx, setting)?;
+        let mut listed = HashSet::new();
+        let moved: Vec<&String> = keys
+            .iter()
+            .filter(|k| (!pinned || saved.contains(k)) && listed.insert(*k))
+            .collect();
+        let mut next = moved.into_iter();
+        let mut list: Vec<String> = Vec::with_capacity(saved.len() + keys.len());
+        if pinned || !keys.is_empty() {
+            for key in &saved {
+                let slot = if listed.contains(key) { next.next() } else { Some(key) };
+                list.extend(slot.cloned());
+            }
+            list.extend(next.cloned());
+        }
+        save_string_list(&tx, setting, &list)?;
+        tx.commit()?;
+        Ok(json!({"settings":self.settings()?}))
+    }
 
     /// Rewrites a moved folder's library references: project folders (skipped
-    /// when the project already lists the new path), pins and hidden roots.
+    /// when the project already lists the new path), pins, manual order and hidden roots.
     pub fn relocate(&mut self, from: &str, to: &str) -> Result<Value> {
         let from = crate::text::index_path(from);
         let to = crate::text::index_path(to);
@@ -645,6 +755,7 @@ impl Library {
             has_to.insert(*project_id);
         }
         rewrite_root_list(&tx, "pinned_projects", "discovered:", &from, &to)?;
+        rewrite_root_list(&tx, "project_order", "discovered:", &from, &to)?;
         rewrite_root_list(&tx, "hidden_roots", "", &from, &to)?;
         tx.commit()?;
         Ok(json!({"ok":true}))
@@ -695,7 +806,31 @@ impl Library {
 }
 
 
-/// A setting holding a JSON array of strings (`hidden_roots`, `pinned_projects`); empty when absent.
+/// Shared per-uid archived and assignment writes for single and bulk updates.
+fn update_chat_flags(
+    tx: &Connection,
+    uid: &str,
+    archived: Option<bool>,
+    assignment: Option<&Assignment>,
+    assigned: Option<i64>,
+) -> Result<()> {
+    if let Some(archived) = archived {
+        tx.execute("UPDATE chat_state SET archived_ms=CASE WHEN ? THEN COALESCE(archived_ms,?) ELSE NULL END WHERE uid=?", params![archived,now_ms(),uid])?;
+    }
+    if let Some(a) = assignment {
+        tx.execute(
+            "UPDATE chat_state SET assignment=?,project_id=? WHERE uid=?",
+            params![a.mode, assigned, uid],
+        )?;
+    }
+    Ok(())
+}
+
+/// A project row's identity in the panel.
+fn is_project_key(key: &str) -> bool {
+    key.starts_with("project:") || key.starts_with("discovered:")
+}
+/// A setting holding a JSON array of strings (`hidden_roots`, `pinned_projects`, `project_order`); empty when absent.
 fn string_list(conn: &Connection, key: &str) -> Result<Vec<String>> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM settings WHERE key=?", [key], |r| r.get(0))
@@ -780,12 +915,24 @@ fn validate_schema(conn: &Connection) -> Result<()> {
         ("archived_ms", "INTEGER", 0),
         ("title", "TEXT", 0),
     ];
+    let chat_state_v6: [(&str, &str, i64); 8] = [
+        ("uid", "TEXT", 1),
+        ("assignment", "TEXT", 0),
+        ("project_id", "INTEGER", 0),
+        ("pinned_ms", "INTEGER", 0),
+        ("archived_ms", "INTEGER", 0),
+        ("title", "TEXT", 0),
+        ("unread_ms", "INTEGER", 0),
+        ("snooze_until_ms", "INTEGER", 0),
+    ];
     let projects: &[(&str, &str, i64)] = if version >= 5 {
         &projects_v5
     } else {
         &projects_before_v5
     };
-    let chat_state: &[(&str, &str, i64)] = if version >= 5 {
+    let chat_state: &[(&str, &str, i64)] = if version >= 6 {
+        &chat_state_v6
+    } else if version >= 5 {
         &chat_state_v5
     } else {
         &chat_state_before_v5

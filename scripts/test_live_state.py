@@ -34,20 +34,23 @@ end
 
 WINDOW = PRELUDE + r'''
 local KIND = "tern-projects-zh.panel"
-local hooks, timers, kv, sent, sent2, runs = {}, {}, {}, {}, {}, 0
+local hooks, timers, kv, sent, sent2, runs, fail_event, warnings = {}, {}, {}, {}, {}, 0, {}, {}
 local link_handlers, toasts, toasts2, prompts, asks, outer_asks, interrupts = {}, {}, {}, {}, {}, {}, {}
 local pending_prompt, ask_error, interrupt_error = nil, nil, nil
+local commands, picks, pending_pick = {}, {}, nil
+local focus_log, focus_error = {}, nil
+local keymap = {["ctrl+alt+r"] = {"plugin.tern-projects-zh.recent"}, ["cmd+alt+s"] = {"plugin.tern-projects-zh.projects"}}
 tern = {
     runtime = {os = "linux"},
     getenv = function() return nil end,
     on = function(name, fn) hooks[name] = hooks[name] or {}; table.insert(hooks[name], fn) end,
     fire = nil,
-    command = function() end,
+    command = function(def) commands[def.id] = def end,
     timer = function(ms, fn) table.insert(timers, {ms = ms, fn = fn}); return {cancel = function() end} end,
     route = {link = function(fn) table.insert(link_handlers, fn) end},
     kv = {get = function(k) return kv[k] end, set = function(k, v) kv[k] = v end},
     json = {encode = function(v) local s = encode(v); decoded[s] = v; return s end, decode = function(v) return v end},
-    log = {warn = function() end},
+    log = {warn = function(msg) table.insert(warnings, msg) end},
 }
 local function fire(name, ev, cx) for _, fn in hooks[name] or {} do fn(ev, cx) end end
 local panes = {
@@ -60,8 +63,8 @@ local agents = {{pane = 1, state = "working"}, {pane = 2, state = "waiting_input
 local listing = {
     panes = {{pane = 1, omp_session_file = "/s/omp-aaa.jsonl"}},
     sessions = {
-        {tabs = {{id = 1, blocks = {{id = 100, live = true, program = KIND}, {id = 1, live = true, program = "omp"}}}}},
-        {tabs = {{id = 2, blocks = {{id = 200, live = true, program = KIND}, {id = 2, live = true, program = "claude", args = {"--resume", "bbb"}}}}}},
+        {name = "会话一", tabs = {{id = 1, blocks = {{id = 100, live = true, program = KIND}, {id = 1, live = true, program = "omp", title = "标题一"}}}}},
+        {name = "会话二", tabs = {{id = 2, blocks = {{id = 200, live = true, program = KIND}, {id = 2, live = true, program = "claude", args = {"--resume", "bbb"}, title = "标题二"}}}}},
     },
 }
 local layouts = {}
@@ -78,7 +81,10 @@ cx = {
         tabs = function() return {{id = 1, position = 1, cwd = "/a"}, {id = 2, position = 2, cwd = "/b"}, {id = 3, position = 3, cwd = "/c"}} end,
         focused = function() return focused end,
         layout = function(_, tab) return layouts[tab] end,
-        event = function(_, pane, ev) table.insert(sent, {pane = pane, act = ev.act, value = ev.value}) end,
+        event = function(_, pane, ev)
+            if fail_event[pane] and fail_event[pane][ev.act] then error("pane not running") end
+            table.insert(sent, {pane = pane, act = ev.act, value = ev.value})
+        end,
         close = function() end,
     },
     agents = {
@@ -91,6 +97,17 @@ cx = {
         table.insert(prompts, opts)
         return {next = function(_, fn) pending_prompt = fn end}
     end,
+    pick = function(_, opts)
+        table.insert(picks, opts)
+        return {next = function(_, fn) pending_pick = fn end}
+    end,
+    layout = {
+        focus = function(_, pane)
+            table.insert(focus_log, pane)
+            if focus_error then error(focus_error) end
+        end,
+    },
+    actions = {keys = function() return keymap end},
     settings = {keybinds = function() return {} end},
     new_block = function(_, kind, args, how, opts)
         local id = 300 + #created
@@ -177,6 +194,20 @@ fire("agent_finished", {pane = 2, result = "exited"}, cx)
 got = take("live-state")
 check(entry(got[100], "claude --resume bbb").unread == nil, "an agent that exits is no longer unread")
 
+-- A sidebar whose send fails is not marked sent: other sidebars still receive it, the
+-- failure warns once per pane, and the next successful poll delivers the missed payload.
+fail_event[100] = {["live-state"] = true}
+agents[1].state = "working"
+fire("agent_state", {pane = 1, old = "idle", new = "working"}, cx)
+got = take("live-state")
+check(got[200] ~= nil and got[100] == nil, "a failed send to one sidebar does not block the others")
+poll()
+check(next(take("live-state")) == nil, "a failing send stays unmarked and retries quietly on the next poll")
+check(#warnings == 1, "a failing send warns once per pane instead of spamming")
+fail_event[100] = nil
+poll()
+got = take("live-state")
+check(got[100] ~= nil and got[200] == nil, "a failed send is delivered on the next successful poll")
 -- Width: a share that moved since the last look is a drag and is stored; nothing else is.
 layouts[1] = {root = {split = "right", ratio = 0.16, {pane = 100}, {pane = 1}}}
 layouts[2] = {root = {split = "right", ratio = 0.16, {pane = 200}, {pane = 2}}}
@@ -306,6 +337,110 @@ check(#toasts == 1 and toasts[1].level == "error" and toasts[1].text == "未能�
 table.clear(interrupts); table.clear(toasts)
 open_link("tern-projects-zh://interrupt?id=zzz", 100)
 check(#interrupts == 0 and #toasts == 1 and toasts[1].text == "这个会话没有在运行", "interrupting an unknown chat toasts instead of calling the agent")
+
+-- Failed turns mark unread + failed until a later done turn or a focus clears them.
+focused = 1
+fire("focus", {pane = 1, tab = 1}, cx)
+fire("agent_finished", {pane = 2, result = "failed"}, cx)
+got = take("live-state")
+check(entry(got[100], "claude --resume bbb").unread == true and entry(got[100], "claude --resume bbb").failed == true, "a failed turn in an unfocused pane is unread and failed")
+fire("agent_finished", {pane = 2, result = "done"}, cx)
+got = take("live-state")
+check(entry(got[100], "claude --resume bbb").unread == true and entry(got[100], "claude --resume bbb").failed == nil, "a later done turn keeps unread and clears failed")
+fire("agent_finished", {pane = 2, result = "failed"}, cx)
+fire("focus", {pane = 2, tab = 2}, cx)
+got = take("live-state")
+check(entry(got[100], "claude --resume bbb").unread == nil and entry(got[100], "claude --resume bbb").failed == nil, "focusing clears unread and failed")
+
+-- seen?id=...: clears unread of every live pane whose key contains the id; only the focused live panel may call it.
+table.clear(toasts)
+focused = 1
+fire("agent_finished", {pane = 2, result = "failed"}, cx)
+take("live-state")
+focused = 100
+r = open_link("tern-projects-zh://seen?id=bbb", 100)
+got = take("live-state")
+check(r ~= nil and r.handled == true and got[100] and entry(got[100], "claude --resume bbb").unread == nil, "seen clears pane 2's mark at once without a poll")
+check(#toasts == 0, "seen toasts nothing")
+focused = 1
+fire("agent_finished", {pane = 2, result = "failed"}, cx)
+take("live-state")
+r = open_link("tern-projects-zh://seen?id=bbb", 100)
+check(r ~= nil and r.handled == true and next(take("live-state")) == nil, "seen from an unfocused panel does nothing")
+r = open_link("tern-projects-zh://seen?id=bbb", 1)
+check(r ~= nil and r.handled == true and next(take("live-state")) == nil, "seen from a foreign pane does nothing")
+focused = 100
+r = open_link("tern-projects-zh://seen?id=zzz", 100)
+check(r ~= nil and r.handled == true and next(take("live-state")) == nil and #toasts == 0, "seen with an unknown id changes nothing and toasts nothing")
+open_link("tern-projects-zh://seen?id=bbb", 100)
+take("live-state")
+
+-- recent: lists non-focused, non-exited agents in visit order, then list order, at most ten.
+check(commands.recent ~= nil and commands.recent.title == "项目：最近的会话" and commands.recent.icon == "clock" and commands.recent.keys == nil, "recent command is registered without default keys")
+agents[1].state = "idle"
+agents[2].state = "waiting_input"
+focused = 1
+fire("focus", {pane = 1, tab = 1}, cx)
+focused = 2
+fire("focus", {pane = 2, tab = 2}, cx)
+focused = 100
+fire("focus", {pane = 100, tab = 1}, cx)
+table.clear(picks)
+commands.recent.run(cx)
+check(#picks == 1 and picks[1].placeholder == "最近的会话" and picks[1].action == "切换" and picks[1].icon == "clock", "recent opens one pick with its placeholder, action and icon")
+local ritems = picks[1].items
+check(#ritems == 2 and ritems[1].pane == 2 and ritems[2].pane == 1, "recent lists pane 2 before pane 1 in visit order")
+check(ritems[1].label == "标题二" and ritems[2].label == "标题一", "recent item labels are the listing titles")
+check(ritems[1].detail == "会话二 · 等待输入" and ritems[2].detail == "会话一 · 空闲", "recent item details join session name and state word")
+check(ritems[1].icon == "terminal" and ritems[1].pane == 2, "recent items carry icon terminal and pane")
+focused = 2
+table.clear(picks)
+commands.recent.run(cx)
+check(#picks == 1 and #picks[1].items == 1 and picks[1].items[1].pane == 1, "recent omits the focused pane")
+table.insert(agents, {pane = 3, state = "exited", cwd = "/tmp/exited"})
+focused = 100
+table.clear(picks)
+commands.recent.run(cx)
+check(#picks[1].items == 2, "recent omits exited agents")
+
+table.clear(focus_log)
+pending_pick(picks[1].items[2], nil, cx)
+check(#focus_log == 1 and focus_log[1] == 1, "choosing an item focuses its pane once")
+pending_pick(nil, nil, cx)
+check(#focus_log == 1, "dismissing the picker focuses nothing")
+focus_error = "gone"
+table.clear(toasts)
+pending_pick(picks[1].items[1], nil, cx)
+focus_error = nil
+check(#toasts == 1 and toasts[1].text == "无法切换到这个会话", "a focus error toasts 无法切换到这个会话")
+
+local saved_agents = agents
+agents = {{pane = 100, state = "idle", cwd = "/a"}}
+table.clear(picks); table.clear(toasts)
+commands.recent.run(cx)
+check(#picks == 0 and #toasts == 1 and toasts[1].text == "没有其他正在运行的会话", "no other running agent toasts and opens no pick")
+
+local saved_list = cx.agents.list
+cx.agents.list = function() error("boom") end
+table.clear(picks); table.clear(toasts)
+commands.recent.run(cx)
+check(#picks == 0 and #toasts == 1 and toasts[1].level == "error" and toasts[1].text == "无法列出正在运行的会话", "a failed agents:list toasts the error instead of saying there are none")
+cx.agents.list = saved_list
+
+agents = {}
+for i = 1, 12 do table.insert(agents, {pane = i, state = "idle", cwd = "/dir" .. i}) end
+table.clear(picks)
+commands.recent.run(cx)
+check(#picks == 1 and #picks[1].items == 10, "recent lists at most ten agents")
+check(picks[1].items[3].label == "dir3", "recent label falls back to the cwd basename without a title")
+agents = saved_agents
+
+table.clear(sent)
+open_link("tern-projects-zh://shortcuts?", 100)
+local sc = take("shortcut-state")[100]
+local found_recent = false
+for _, chord in sc.bindings.recent or {} do if chord == "ctrl+alt+r" then found_recent = true end end
+check(found_recent, "shortcuts? reports the chords bound to recent")
 print("Live state (window): " .. tostring(assertions) .. " assertions passed (no terminal or window)")
 '''
 
@@ -333,11 +468,16 @@ local chats = {
     {uid = "omp:m4", id = "m4", agent = "omp", title = "Not running", cwd = "/tmp/proj", updated_ms = 70},
 }
 local pending = {}
+local requests, opened = {}, {}
+local marked_chats, snoozed_chats = {}, {}
 local modules = {picker = {}}
 modules.cli = {
     status = function() return nil end,
     run = function(_, _, cb) if cb then cb({}) end end,
-    request = function(payload, cb) table.insert(pending, {payload = payload, cb = cb}) end,
+    request = function(payload, cb)
+        table.insert(pending, {payload = payload, cb = cb})
+        table.insert(requests, payload)
+    end,
 }
 local function require(path) return assert(modules[string.match(path, "([^/]+)$")], path) end
 __MODULES__
@@ -348,7 +488,7 @@ local function flush()
         if job.payload.op == "snapshot" and job.payload.view == "mine" then
             local copy = {}
             for _, c in chats do table.insert(copy, table.clone(c)) end
-            job.cb({projects = {{id = 1, name = "P", folders = {"/tmp/proj"}, sessions = copy, count = #copy}}, settings = {}, pinned = {}, recent = {}}, nil)
+            job.cb({projects = {{id = 1, name = "P", folders = {"/tmp/proj"}, sessions = copy, count = #copy}}, settings = {}, pinned = {}, recent = {}, marked = marked_chats, snoozed = snoozed_chats}, nil)
         elseif job.payload.op == "snapshot" then
             job.cb({projects = {}, settings = {}, pinned = {}, recent = {}}, nil)
         else
@@ -356,7 +496,8 @@ local function flush()
         end
     end
 end
-local cx = {pane = 1, render = function() end, frame = function() end, toast = function() end, open = function() end, copy = function() end}
+local toasts_p = {}
+local cx = {pane = 1, render = function() end, frame = function() end, toast = function(_, level, text) table.insert(toasts_p, text) end, open = function(_, url) table.insert(opened, url) end, copy = function() end}
 local function walk(n, out)
     if type(n) ~= "table" then return end
     table.insert(out, n)
@@ -402,7 +543,16 @@ check(idle.role == "tern-projects.in-chat-away", "an idle chat elsewhere gets th
 check(says(idle.value, "未读 ") and string.find(idle.title, "未读", 1, true) ~= nil, "an unread turn is named in words and in the tooltip")
 check(not says(works.value, "未读 "), "a chat without an unread turn shows no unread text")
 check(item(s, "project:1:omp:m4").role == "tern-projects.in-chat", "a chat with no pane stays plain")
-check(s.stat_shown[3] == "3" and s.stat_shown[4] == "1", "running counts agents in every session; a shell pane is not an agent")
+check(stat(s, "工作中") and not stat(s, "运行中"), "the third readout is labelled 工作中, not 运行中")
+local function stat_box(p, label)
+    for _, n in nodes(p) do
+        if (n.props.class == "tp-stat" or string.find(n.props.class or "", "tp-stat-b", 1, true)) and n.children and n.children[1] and n.children[1].props.text == label then return n end
+    end
+end
+local function count_of(p, label) local box = stat_box(p, label); return box and box.children[2].props.text end
+check(s.stat_shown[3] == "1" and count_of(s, "工作中") == "1" and s.stat_shown[4] == "1", "工作中 counts only working agents (1), while 1 agent waits")
+local work_btn = stat_box(s, "工作中")
+check(work_btn.kind == "button" and work_btn.props.attrs["aria-expanded"] == "false", "工作中 is a collapsed button while an agent works")
 check(stat(s, "等待输入"), "the waiting readout appears while an agent waits")
 -- Chats that need you in another tab lead the list: waiting first, then unread; this tab's chats are on screen.
 local attn = s.rows["h:attention"]
@@ -555,6 +705,252 @@ calm.indexing = false
 check(not index_figure(calm), "the figure leaves with the index run")
 tern.runtime.os = "windows"
 check(open_at("\\TMP\\Proj").sel == "project:1", "Windows folders match across slashes and case")
+tern.runtime.os = "linux"
+
+-- 工作中 section and per-chat marks.
+local function menu_has(s, key, id)
+    local it = item(s, key)
+    for _, e in it.actions.menu or {} do if e.id == id then return true end end
+    return false
+end
+local function live_send(s, value) panel.event(s, {ev = "action", act = "live-state", value = value}, cx) end
+kv["tpzh-show-working"] = nil
+local w = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+flush()
+check(w.show_working == false, "工作中 starts closed")
+live_send(w, {
+    {key = "/s/m1.jsonl", state = "waiting_input"},
+    {key = "/s/m2.jsonl", state = "working", here = true},
+    {key = "claude --resume unknown-z", state = "working"},
+})
+check(count_of(w, "工作中") == "2" and stat_box(w, "工作中").kind == "button", "工作中 counts 2 working agents")
+panel.event(w, {ev = "action", act = "working"}, cx)
+check(kv["tpzh-show-working"] == true and w.rows["h:working"] and w.rows["h:working"].ref.label == "工作中", "working opens the 工作中 section and remembers it")
+check(w.sel and string.sub(w.sel, 1, 5) == "work:", "opening 工作中 selects its first row")
+local i_attn_end = 0
+for i, k in w.order do if string.sub(k, 1, 5) == "attn:" then i_attn_end = i end end
+local i_hw, i_w1, i_wrest, i_pin_or_proj = table.find(w.order, "h:working"), table.find(w.order, "work:omp:m2"), table.find(w.order, "work:rest"), table.find(w.order, "h:pinned") or table.find(w.order, "h:projects")
+check(i_hw and i_hw > i_attn_end and i_w1 and i_w1 > i_hw and i_wrest and i_wrest > i_w1 and i_pin_or_proj and i_wrest < i_pin_or_proj, "工作中 sits after 需要你 and before 已置顶 / 项目, with work: rows and the note row")
+check(item(w, "work:rest").label == "另有 1 个工作中的 agent 不在面板已载入的会话里", "work:rest names the unlisted working agent count")
+check(stat_box(w, "工作中").props.attrs["aria-expanded"] == "true", "an open 工作中 button reports aria-expanded true")
+local w2 = panel.init(cx, {"projects", "/tmp/proj"}, nil); flush()
+live_send(w2, {{key = "/s/m2.jsonl", state = "working", here = true}})
+check(w2.show_working == true and w2.rows["h:working"] ~= nil, "a reopened panel remembers 工作中 open")
+panel.event(w, {ev = "action", act = "working"}, cx)
+check(kv["tpzh-show-working"] == false and w.rows["h:working"] == nil, "firing working again closes the section and stores false")
+panel.event(w, {ev = "action", act = "working"}, cx)
+local rows_open = w.rows
+live_send(w, {
+    {key = "/s/m1.jsonl", state = "waiting_input"},
+    {key = "/s/m2.jsonl", state = "working", here = true},
+    {key = "claude --resume unknown-z", state = "working"},
+})
+check(w.rows == rows_open, "a payload that leaves working chats unchanged keeps the rows")
+live_send(w, {
+    {key = "/s/m1.jsonl", state = "waiting_input"},
+    {key = "/s/m3.jsonl", state = "working"},
+})
+check(w.rows ~= rows_open and w.rows["work:omp:m3"] ~= nil, "a payload that changes working chats rebuilds the rows")
+live_send(w, {{key = "/s/m4.jsonl", state = "idle"}})
+check(count_of(w, "工作中") == "0" and stat_box(w, "工作中").kind == "div", "工作中 is a plain div when no agent works")
+
+-- Unlisted count: listed chats (in 需要你 or working in two panes) never add to unlisted.
+live_send(w, {{key = "/s/m1.jsonl", state = "working", unread = true}})
+check(w.rows["attn:omp:m1"] ~= nil and w.rows["work:rest"] == nil, "a working chat listed in 需要你 is not counted as unlisted")
+live_send(w, {{key = "/s/m2.jsonl", state = "working"}, {key = "/other/m2.jsonl", state = "working"}})
+check(w.rows["work:rest"] == nil, "a chat working in two panes is not counted as unlisted")
+live_send(w, {{key = "pwsh.exe --unknown", state = "working"}})
+check(w.rows["work:rest"] ~= nil and string.find(w.rows["work:rest"].ref.label, "另有 1 个", 1, true) ~= nil, "one unknown working pane still adds the unlisted note")
+
+-- Selection follows its chat from 需要你 or 工作中 to another row of the same chat.
+live_send(w, {{key = "/s/m1.jsonl", state = "waiting_input"}})
+check(w.rows["attn:omp:m1"] ~= nil, "setup: m1 is in 需要你")
+w.sel = "attn:omp:m1"
+live_send(w, {{key = "/s/m1.jsonl", state = "idle"}})
+check(w.sel == "project:1:omp:m1" or w.sel == "recent:omp:m1", "selection follows attn chat to its project or recent row, got " .. tostring(w.sel))
+w.sel = "work:omp:m2"
+w.show_working = true
+live_send(w, {{key = "/s/m2.jsonl", state = "working"}})
+w.sel = "work:omp:m2"
+live_send(w, {{key = "/s/m2.jsonl", state = "idle"}})
+check(w.rows["work:omp:m2"] == nil and (w.sel == "project:1:omp:m2" or w.sel == "recent:omp:m2"), "selection follows work chat to its project or recent row, got " .. tostring(w.sel))
+
+-- Panel options offers show-working only while an agent works; hide-working while the section is on.
+w.show_working = false
+w.menu = nil
+panel.event(w, {ev = "action", act = "panel-options"}, cx)
+check(table.find(w.menu.ids, "show-working") == nil and table.find(w.menu.ids, "hide-working") == nil, "no show-working option when no agent works and section is off")
+live_send(w, {{key = "/s/m2.jsonl", state = "working"}})
+w.menu = nil
+panel.event(w, {ev = "action", act = "panel-options"}, cx)
+check(table.find(w.menu.ids, "show-working") ~= nil, "show-working offered while an agent works and section is off")
+w.show_working = true
+w.menu = nil
+panel.event(w, {ev = "action", act = "panel-options"}, cx)
+check(table.find(w.menu.ids, "hide-working") ~= nil and table.find(w.menu.ids, "show-working") == nil, "hide-working offered while section is on")
+w.show_working = false
+
+-- 失败 outranks 已到时间 and 未读, and yields to a new working turn.
+live_send(w, {
+    {key = "/s/m1.jsonl", state = "waiting_input"},
+    {key = "/s/m2.jsonl", state = "idle", unread = true, failed = true},
+    {key = "/s/m3.jsonl", state = "idle", unread = true},
+})
+local v_m2 = item(w, "project:1:omp:m2").value
+check(says(v_m2, "失败 ") and v_m2[1].props.class == "error", "a failed turn reads 失败 with class error")
+local iw, ifail, iun = table.find(w.order, "attn:omp:m1"), table.find(w.order, "attn:omp:m2"), table.find(w.order, "attn:omp:m3")
+check(iw and ifail and iun and iw < ifail and ifail < iun, "需要你 orders 等待输入, 失败, 未读")
+panel.event(w, {ev = "action", act = "live-state", value = {{key = "/s/m3.jsonl", state = "working"}, {key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}}}, cx)
+folded(w)
+check(says(item(w, "project:1").value, "失败"), "a folded project says 失败")
+panel.event(w, {ev = "action", act = "live-state", value = {{key = "/s/m1.jsonl", state = "working"}, {key = "/s/m3.jsonl", state = "working"}, {key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}}}, cx)
+check(says(item(w, "project:1").value, "失败") and not says(item(w, "project:1").value, "工作中"), "失败 outranks 工作中 on a folded group")
+panel.event(w, {ev = "action", act = "activate", value = "project%3A1"}, cx)
+live_send(w, {{key = "/s/m2.jsonl", state = "working", unread = true, failed = true}})
+local work_m2 = item(w, "project:1:omp:m2")
+check(not says(work_m2.value, "失败 ") and not says(work_m2.value, "未读 "), "a working turn supersedes its failed and unread marks")
+
+-- 已到时间 stands after 失败 and before 未读.
+local failed_chat = {uid = "omp:f1", id = "f1", agent = "omp", title = "Failed", cwd = "/tmp/proj", updated_ms = 60}
+local unread_chat = {uid = "omp:u1", id = "u1", agent = "omp", title = "Unread", cwd = "/tmp/proj", updated_ms = 50, unread = true}
+chats[#chats + 1] = failed_chat
+chats[#chats + 1] = unread_chat
+marked_chats = {unread_chat}
+local m = panel.init(cx, {"projects", "/tmp/proj"}, nil)
+flush()
+live_send(m, {{key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}})
+-- Put the due chat into the snapshot lists and reload so m holds it.
+chats[#chats + 1] = {uid = "omp:due2", id = "due2", agent = "omp", title = "Due2", cwd = "/tmp/proj", updated_ms = 40, snooze_until_ms = os.time() * 1000 - 1000}
+marked_chats = {unread_chat, chats[#chats]}
+follow(m, "refresh"); flush()
+check(m.rows["attn:omp:u1"] ~= nil, "a chat marked unread by hand is in 需要你 even with an empty live payload")
+check(m.rows["attn:omp:due2"] ~= nil, "a due chat is listed in 需要你")
+live_send(m, {{key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}})
+local i_f, i_d, i_u = table.find(m.order, "attn:omp:m2"), table.find(m.order, "attn:" .. chats[#chats].uid), table.find(m.order, "attn:omp:u1")
+check(i_f and i_d and i_u and i_f < i_d and i_d < i_u, "需要你 orders 失败 before 已到时间 before 未读")
+check(says(item(m, "attn:omp:u1").value, "未读 "), "hand-marked unread row reads 未读")
+check(says(item(m, "attn:" .. chats[#chats].uid).value, "已到时间 "), "due row reads 已到时间")
+check(menu_has(m, "attn:omp:u1", "mark-read") and not menu_has(m, "attn:omp:u1", "mark-unread"), "a marked chat's menu offers mark-read, not mark-unread")
+check(menu_has(m, "project:1:omp:m1", "mark-unread") and not menu_has(m, "project:1:omp:m1", "mark-read"), "an ordinary chat's menu offers mark-unread")
+
+table.clear(requests)
+panel.event(m, {ev = "action", act = "mark-unread", value = "project%3A1%3Aomp%3Am1"}, cx)
+flush()
+check(requests[1] and requests[1].op == "chats-update" and requests[1].unread == true and requests[1].uids[1] == "omp:m1", "mark-unread sends chats-update with unread=true for that uid")
+table.clear(opened); table.clear(requests)
+panel.event(m, {ev = "action", act = "mark-read", value = "attn%3Aomp%3A" .. chats[#chats].id}, cx)
+flush()
+check(requests[1] and requests[1].op == "chats-update" and requests[1].unread == false and requests[1].snooze_until_ms == tern.json.null, "mark-read on a due chat sends unread=false and null snooze_until_ms")
+-- A live unread turn's mark-read opens the seen route instead.
+live_send(m, {{key = "/s/m3.jsonl", state = "idle", unread = true}})
+table.clear(opened)
+panel.event(m, {ev = "action", act = "mark-read", value = "project%3A1%3Aomp%3Am3"}, cx)
+check(#opened == 1 and opened[1] == "tern-projects-zh://seen?id=m3", "mark-read on a live unread turn opens seen?id=")
+
+-- Opening (not forking) and following a marked chat clear its hand marks once.
+local m1_chat
+for _, c in chats do if c.uid == "omp:m1" then m1_chat = c end end
+m1_chat.unread = true
+m1_chat.snooze_until_ms = nil
+marked_chats = {m1_chat}
+m1_chat.resume = {kind = "tab", command = "omp --resume m1", fork_command = "omp --fork m1"}
+follow(m, "refresh"); flush()
+table.clear(requests)
+panel.event(m, {ev = "action", act = "fork", value = "project%3A1%3Aomp%3Am1"}, cx)
+local fork_clears = 0
+for _, r in requests do if r.op == "chats-update" and r.unread == false then fork_clears += 1 end end
+check(fork_clears == 0, "forking a marked chat does not clear its marks")
+table.clear(requests)
+panel.event(m, {ev = "action", act = "activate", value = "project%3A1%3Aomp%3Am1"}, cx)
+local resume_clears = 0
+for _, r in requests do if r.op == "chats-update" and r.unread == false and r.uids[1] == "omp:m1" then resume_clears += 1 end end
+check(resume_clears == 1, "resuming a marked chat sends the clearing request once")
+m1_chat.unread = true
+marked_chats = {m1_chat}
+follow(m, "refresh"); flush()
+table.clear(requests)
+follow(m, "follow-chat", "/s/m1.jsonl")
+follow(m, "follow-chat", "/s/m1.jsonl")
+local follow_clears = 0
+for _, r in requests do if r.op == "chats-update" and r.unread == false and r.uids[1] == "omp:m1" then follow_clears += 1 end end
+check(follow_clears == 1, "a second follow-chat for an already-cleared chat sends nothing")
+
+-- Fix round 1: signature boundary between attention uids and working uids.
+local saved_chats, saved_marked = chats, marked_chats
+chats = {
+    {uid = "omp:m1", id = "m1", agent = "omp", title = "Waits", cwd = "/tmp/proj", updated_ms = 100},
+    {uid = "omp:m3", id = "m3", agent = "omp", title = "Works", cwd = "/tmp/proj", updated_ms = 80},
+}
+marked_chats = {}
+kv["tpzh-show-working"] = true
+local sigp = panel.init(cx, {"projects", "/tmp/proj"}, nil); flush()
+live_send(sigp, {{key = "/s/m1.jsonl", state = "waiting_input"}, {key = "/s/m3.jsonl", state = "working"}})
+local sig_rows = sigp.rows
+check(sigp.rows["attn:omp:m1"] ~= nil and sigp.rows["work:omp:m3"] ~= nil, "setup: m1 in 需要你, m3 in 工作中")
+live_send(sigp, {{key = "/s/m1.jsonl", state = "waiting_input"}, {key = "/s/m3.jsonl", state = "idle", unread = true, failed = true}})
+check(sigp.rows ~= sig_rows and sigp.rows["work:omp:m3"] == nil and sigp.rows["attn:omp:m3"] ~= nil, "signature separates attention uids from working uids so rows rebuild")
+kv["tpzh-show-working"] = false
+chats, marked_chats = saved_chats, saved_marked
+
+-- Fix round 1: an in-flight clear by uid dedupes copies, and an error restores the fields.
+m1_chat.unread = true; m1_chat.snooze_until_ms = nil
+marked_chats = {m1_chat}
+follow(m, "refresh"); flush()
+table.clear(requests)
+panel.event(m, {ev = "action", act = "activate", value = "project%3A1%3Aomp%3Am1"}, cx)
+follow(m, "follow-chat", "/s/m1.jsonl")
+local inflight, clear_job = 0, nil
+for i, j in pending do if j.payload.op == "chats-update" then inflight += 1; clear_job = {i = i, job = j} end end
+check(inflight == 1, "resume plus follow-chat before the answer sends one clearing request")
+if clear_job then
+    table.remove(pending, clear_job.i)
+    clear_job.job.cb({}, "network down")
+end
+local row_m1 = m.rows["project:1:omp:m1"] and m.rows["project:1:omp:m1"].ref
+check(row_m1 and row_m1.unread == true, "an error answer restores unread on the chat table")
+table.clear(requests)
+panel.event(m, {ev = "action", act = "activate", value = "project%3A1%3Aomp%3Am1"}, cx)
+local retry_clears = 0
+for _, r in requests do if r.op == "chats-update" and r.unread == false and r.uids[1] == "omp:m1" then retry_clears += 1 end end
+check(retry_clears == 1, "a later resume after an error sends the clearing request again")
+flush()
+
+-- Fix round 1: mark-read with a live unread turn AND a stored mark clears both.
+local both_chat = {uid = "omp:both1", id = "both1", agent = "omp", title = "Both", cwd = "/tmp/proj", updated_ms = 30, unread = true, snooze_until_ms = os.time() * 1000 - 5000}
+table.insert(chats, both_chat)
+table.insert(marked_chats, both_chat)
+follow(m, "refresh"); flush()
+live_send(m, {{key = "/s/both1.jsonl", state = "idle", unread = true}})
+table.clear(opened); table.clear(requests); table.clear(toasts_p)
+panel.event(m, {ev = "action", act = "mark-read", value = "attn%3Aomp%3Aboth1"}, cx)
+flush()
+check(#opened == 1 and opened[1] == "tern-projects-zh://seen?id=both1", "mark-read with both live unread and stored marks opens one seen link")
+check(#toasts_p == 1 and toasts_p[1] == "已标为已读", "mark-read with both toasts 已标为已读 once")
+local both_updates = 0
+for _, r in requests do if r.op == "chats-update" and r.uids and r.uids[1] == "omp:both1" and r.unread == false then both_updates += 1 end end
+check(both_updates == 1, "mark-read with both also sends one chats-update clearing stored marks")
+-- A failed mark-read save leaves the stored unread mark (and its 需要你 row) intact.
+local fail_mr = {uid = "omp:mr_fail", id = "mr_fail", agent = "omp", title = "MR fail", cwd = "/tmp/proj", updated_ms = 40, unread = true, snooze_until_ms = os.time() * 1000 - 5000}
+table.insert(chats, fail_mr)
+table.insert(marked_chats, fail_mr)
+follow(m, "refresh"); flush()
+live_send(m, {{key = "/s/mr_fail.jsonl", state = "idle", unread = true}})
+follow(m, "refresh"); flush()
+table.clear(pending); table.clear(requests)
+check(m.rows["attn:omp:mr_fail"] ~= nil, "setup: mr_fail is in 需要你")
+panel.event(m, {ev = "action", act = "mark-read", value = "attn%3Aomp%3Amr_fail"}, cx)
+local mr_job, mr_idx = nil, nil
+for i, j in pending do if j.payload.op == "chats-update" then mr_job = j; mr_idx = i end end
+check(mr_job ~= nil, "mark-read queues a chats-update")
+if mr_job and mr_idx then
+    table.remove(pending, mr_idx)
+    mr_job.cb(nil, "save failed")
+    flush()
+end
+check(fail_mr.unread == true and fail_mr.snooze_until_ms ~= nil, "a failed mark-read save keeps unread and snooze_until_ms")
+check(m.rows["attn:omp:mr_fail"] ~= nil, "a failed mark-read save leaves the chat in 需要你")
+table.clear(requests); table.clear(pending)
+
 print("Live state (panel): " .. tostring(assertions) .. " assertions passed (no model or network)")
 '''
 

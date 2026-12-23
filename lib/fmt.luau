@@ -24,6 +24,46 @@ function fmt.age(ms: number): string
 	return MONTHS[t.month] .. " " .. t.year
 end
 
+-- Epoch (seconds) of a local wall-clock time: os.time reads a table as UTC in Luau, os.date gives local time.
+-- Re-measures the offset at the corrected instant so DST change days use that day's offset; os.time normalises day overflow.
+local function wall_at(y: number, m: number, day: number, hour: number): number
+	local raw = os.time({year = y, month = m, day = day, hour = hour, min = 0, sec = 0})
+	local d1 = os.date("*t", raw) :: any
+	local off1 = os.time({year = d1.year, month = d1.month, day = d1.day, hour = d1.hour, min = d1.min, sec = d1.sec}) - raw
+	local corrected = raw - off1
+	local d2 = os.date("*t", corrected) :: any
+	local off2 = os.time({year = d2.year, month = d2.month, day = d2.day, hour = d2.hour, min = d2.min, sec = d2.sec}) - corrected
+	return raw - off2
+end
+
+-- Clock time of a millisecond timestamp: 今天 15:30, 明天 09:00, or 12月28日 09:00.
+function fmt.clock(ms: number, now: number?): string
+	local t = os.date("*t", math.floor(ms / 1000)) :: any
+	local d0 = os.date("*t", now or os.time()) :: any
+	local hm = string.format("%02d:%02d", t.hour, t.min)
+	if t.year == d0.year and t.month == d0.month and t.day == d0.day then return "今天 " .. hm end
+	local d1 = os.date("*t", wall_at(d0.year, d0.month, d0.day + 1, 12)) :: any
+	if t.year == d1.year and t.month == d1.month and t.day == d1.day then return "明天 " .. hm end
+	return string.format("%d月%d日 %s", t.month, t.day, hm)
+end
+
+-- Reminder presets for `now` (seconds); every result is in the future on a whole minute.
+function fmt.reminder_times(now: number): {{label: string, at: number}}
+	local out = {{label = "1 小时后", at = math.floor(now / 60) * 60 + 3600}, {label = "3 小时后", at = math.floor(now / 60) * 60 + 10800}}
+	local d = os.date("*t", now) :: any
+	if d.hour < 17 then
+		table.insert(out, {label = "今天 18:00", at = wall_at(d.year, d.month, d.day, 18)})
+	end
+	table.insert(out, {label = "明天 09:00", at = wall_at(d.year, d.month, d.day + 1, 9)})
+	local days = (9 - d.wday) % 7
+	if days == 0 then days = 7 end
+	-- Sunday's Monday is tomorrow (days == 1), already covered by 明天 09:00.
+	if days > 1 then
+		table.insert(out, {label = "下周一 09:00", at = wall_at(d.year, d.month, d.day + days, 9)})
+	end
+	return out
+end
+
 -- Long relative time for sentences: "刚刚", "5 分钟前", "3 月 2 日".
 function fmt.ago(ms: number): string
 	local diff = os.time() * 1000 - ms

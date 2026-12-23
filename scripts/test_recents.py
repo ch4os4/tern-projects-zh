@@ -40,6 +40,7 @@ tern = {
 local global_recent = {{uid = "all-1", title = "All one"}, {uid = "all-2", title = "All two"}}
 local scoped_recent = {{uid = "repo-1", title = "Repo one"}}
 local projects, dirs, pins, snapshot_error = {}, nil, nil, nil
+local manual = nil
 local calls, pending = {}, {}
 local modules = {picker = {}, resume = {}, updates = {get = function() return {} end, subscribe = function() return function() end end}}
 modules.cli = {
@@ -57,7 +58,9 @@ local function answer(job)
     local p = job.payload
     if p.op == "snapshot" then
         if snapshot_error then job.cb(nil, snapshot_error); return end
-        job.cb({projects = if p.view == "discovered" and dirs then dirs else projects, settings = {pinned_projects = pins}, pinned = {}, recent = if p.recent_cwd then table.clone(scoped_recent) else table.clone(global_recent)}, nil)
+        job.cb({projects = if p.view == "discovered" and dirs then dirs else projects, settings = {pinned_projects = pins, project_order = manual}, pinned = {}, recent = if p.recent_cwd then table.clone(scoped_recent) else table.clone(global_recent)}, nil)
+    elseif p.op == "project-order" then
+        job.cb({settings = {pinned_projects = if p.pinned then p.keys else pins, project_order = if p.pinned then manual else p.keys}}, nil)
     else
         job.cb({}, nil)
     end
@@ -264,6 +267,74 @@ sent = pick(pinner, "project:2", "unpin-project")
 check(sent.op == "project-pin" and sent.key == "project:2" and sent.pinned == false, "a pinned row offers unpin")
 pins = {"discovered:/tmp/b"}; flush()
 check(order(pinner) == "discovered:/tmp/b project:1 project:2 discovered:/tmp/a", "an unpinned project returns to its place")
+-- Dragging a project's name saves a manual order; pinned rows and the others sort apart.
+do
+    local function find(n, key)
+        if type(n) ~= "table" or not n.props then return nil end
+        if n.kind == "item" and n.props.key == key then return n end
+        for _, child in n.children do
+            local hit = find(child, key)
+            if hit then return hit end
+        end
+        return nil
+    end
+    local function drop(key, target, side)
+        local main = panel.view(pinner, cx).main
+        local from, to = find(main, key), find(main, target)
+        check(from.props.drag ~= nil and to.props.drop ~= nil, "project rows can be dragged and dropped on")
+        panel.event(pinner, {ev = "action", id = "main.rows." .. target, act = to.props.drop, item = "main.rows." .. key .. "." .. from.children[1].props.key, value = side}, cx)
+        check(find(panel.view(pinner, cx).main, key).children[1].props.key ~= from.children[1].props.key, "a dropped name is redrawn, moved or refused")
+        return calls[#calls]
+    end
+    local function press(key) return panel.key(pinner, key, cx) end
+    local peer = start(nil); flush()
+    sent = drop("project:2", "project:1", "before")
+    check(sent.op == "project-order" and sent.pinned == false and table.concat(sent.keys, " ") == "project:2 project:1 discovered:/tmp/a", "a drop saves its section without the pins")
+    check(order(pinner) == "discovered:/tmp/b project:2 project:1 discovered:/tmp/a", "the row moves before the save answers")
+    settle()
+    check(order(peer) == "discovered:/tmp/b project:2 project:1 discovered:/tmp/a", "another tab's sidebar takes the saved order without a reload")
+    manual = sent.keys; flush()
+    check(order(pinner) == "discovered:/tmp/b project:2 project:1 discovered:/tmp/a", "the saved order comes back with the next snapshot")
+    local count = #calls
+    drop("project:1", "discovered:/tmp/b", "before")
+    drop("discovered:/tmp/b", "project:1", "after")
+    drop("project:2", "project:1", "before")
+    check(#calls == count and order(pinner) == "discovered:/tmp/b project:2 project:1 discovered:/tmp/a", "a drop across the pins or in place changes nothing")
+    local saved = projects
+    projects = {saved[1], saved[2], {id = "3", name = "Three", folders = {"/tmp/three"}, count = 0}}
+    action(pinner, "reload"); flush()
+    check(order(pinner) == "discovered:/tmp/b project:3 project:2 project:1 discovered:/tmp/a", "a row the order does not know leads the others")
+    projects = saved
+    action(pinner, "reload"); flush()
+    -- The keyboard moves the selected row one place; a failed save puts it back.
+    pinner.sel = "project:2"
+    check(press({name = "down", alt = true}) and table.concat(calls[#calls].keys, " ") == "project:1 project:2 discovered:/tmp/a", "Alt+Down moves the selected project one place")
+    check(pinner.sel == "project:2" and order(pinner) == "discovered:/tmp/b project:1 project:2 discovered:/tmp/a", "the moved row stays selected")
+    table.remove(pending).cb(nil, "disk full"); flush()
+    check(order(pinner) == "discovered:/tmp/b project:2 project:1 discovered:/tmp/a", "a failed save restores the saved order")
+    count = #calls
+    check(press({name = "up", alt = true}) and #calls == count and pinner.sel == "project:2", "Alt+Up stops at the pins")
+    -- A snapshot requested before the drop must not put the old order back.
+    action(pinner, "reload")
+    sent = drop("discovered:/tmp/a", "project:2", "before")
+    while pending[1].payload.op ~= "project-order" do settle() end
+    check(order(pinner) == "discovered:/tmp/b discovered:/tmp/a project:2 project:1", "an older snapshot does not undo the move")
+    manual = sent.keys; flush()
+    pinner.sel = nil
+    press({name = "f10", shift = true})
+    check(table.find(pinner.menu.ids, "auto-order") ~= nil, "a manual order can be cleared from the panel options")
+    panel.event(pinner, {ev = "action", id = "layer.menu", act = "menu", value = "auto-order"}, cx)
+    sent = calls[#calls]
+    check(sent.op == "project-order" and #sent.keys == 0 and sent.pinned == false, "clearing sends no keys")
+    manual = nil; flush()
+    check(order(pinner) == "discovered:/tmp/b project:1 project:2 discovered:/tmp/a", "the automatic order returns")
+    pins = {"discovered:/tmp/b", "project:2"}
+    action(pinner, "reload"); flush()
+    sent = drop("project:2", "discovered:/tmp/b", "before")
+    check(sent.pinned == true and table.concat(sent.keys, " ") == "project:2 discovered:/tmp/b", "pinned rows sort among themselves")
+    pins = sent.keys; flush()
+    check(order(pinner) == "project:2 discovered:/tmp/b project:1 discovered:/tmp/a", "the pin order is kept")
+end
 print("Recents scope: " .. tostring(assertions) .. " assertions passed (no model or network)")
 '''
     names = ("textfield", "fmt", "input", "ui", "project-editor", "picker", "ascii", "resume", "workspaces", "panel")
