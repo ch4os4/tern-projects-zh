@@ -393,7 +393,7 @@ local ASCII_KEY = "tpzh-ascii" -- tern.kv: false turns every figure off
 local HEAT_WEEKS, TODAY_LIMIT = 16, 300
 local function ascii_on(s: any): boolean return s.ascii ~= false end
 local function fig_period(s: any): number?
-	if not ascii_on(s) then return nil end
+	if s.resting or not ascii_on(s) then return nil end
 	if s.indexing then return 166 end
 	return if #s.live > 0 then 1000 else nil
 end
@@ -929,6 +929,22 @@ local function refresh(s: any, automatic: boolean?)
 		s.indexing = false
 		if err then s.error = err; s.error_reload = false; s.cx:render() else s.indexed_at = os.time(); reload(s) end
 	end)
+end
+-- Rows already read their state at render; only a change in 需要你 (or 工作中 while open) rebuilds them,
+-- so the page and selection stay put otherwise. The drawer follows a selection that left.
+function triage.show_live(s: any)
+	stat_update(s); fig_wake(s)
+	if s.mode == "projects" and select(4, attention_chats(s)) ~= s.attention_sig then rebuild(s); follow_preview(s) end
+	s.cx:render()
+end
+-- Every tab has a sidebar, and Tern draws a repaint of a hidden one in full. One that no window shows
+-- rests: no figures, no timed refresh. It keeps the live states it is sent and catches up when shown.
+function triage.rest(s: any, resting: boolean)
+	if (s.resting == true) == resting then return end
+	s.resting = resting
+	if resting then return end
+	triage.show_live(s)
+	if s.refresh_due then s.refresh_due = nil; refresh(s, true) end
 end
 local LIVE_LABEL: {[string]: string} = {working = "工作中", waiting_input = "等待输入", idle = "空闲", exited = "已退出"}
 -- A folded group says which of its chats needs you most: 等待输入, 失败, 工作中, 已到时间, 未读.
@@ -1974,6 +1990,8 @@ function triage.picks_action(s: any, act: string)
 			triage.clear_picks(s)
 			triage.offer_undo(s, "已归档 " .. tostring(#uids) .. " 个会话", {op = "chats-update", uids = uids, archived = false})
 		end)
+	elseif act == "picks-delete…" then
+		triage.confirm_deletes(s, chats)
 	elseif act == "picks-move" then
 		move_picker(s, chats)
 	elseif act == "picks-snooze" then
@@ -1989,7 +2007,7 @@ local function menu_entries(s: any, key: string): {string}
 	if not row then return {} end
 	if row.kind == "session" then
 		if s.picked and s.picked[row.ref.uid] and next(s.picked, (next(s.picked))) ~= nil then
-			return {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear"}
+			return {"picks-archive", "picks-move", "picks-snooze", "-", "picks-delete…", "-", "picks-clear"}
 		end
 		-- mark-read covers live unread too (it opens the seen route), alongside 失败 / 未读 / 已到时间.
 		local _, _, m_unread, m_failed = live_state(s, row.ref)
@@ -2107,6 +2125,7 @@ local MENU_META: {[string]: any} = {
 	["recent=all"] = {label = "最近：全部会话", icon = "layers"},
 	["picks-archive"] = {label = "归档所选会话", icon = "inbox"},
 	["picks-move"] = {label = "移动所选会话…", icon = "folder-go"},
+	["picks-delete…"] = {label = "永久删除所选会话…", icon = "trash", tone = "error"},
 	["picks-clear"] = {label = "取消选择", icon = "x", hint = {"esc"}},
 }
 -- The right-click menu Tern draws natively. A bare id would be labelled from itself in English
@@ -2246,9 +2265,145 @@ local function confirm_recycle(s: any, p: any)
 		conf.focus = 1
 	end)
 end
+-- Other chats keep writing to what a deletion shares with them (folders, prompt history), and that
+-- voids a preview within seconds. So look again right before each delete, and go on only when it
+-- removes exactly what was confirmed.
+function triage.delete_one(seen: any, tries: number, done: (any?, string?) -> ())
+	cli.request({op = "delete-preview", uid = seen.uid}, function(p, err)
+		if err or not p then done(nil, err or "没有收到检查结果"); return end
+		if type(p.blocked_reason) == "string" then done(nil, p.blocked_reason); return end
+		if p.source ~= seen.source or table.concat(p.targets or {}, "\n") ~= table.concat(seen.targets or {}, "\n") then
+			done(nil, "确认后会话内容有变化，已保留。"); return
+		end
+		cli.request({op = "delete", uid = p.uid, expected_source = p.source, expected_version = p.version}, function(data, failed)
+			if failed and tries > 1 and (string.find(failed, "obtain a fresh", 1, true) or string.find(failed, "index operation busy", 1, true)) then
+				tern.timer(400, function() triage.delete_one(seen, tries - 1, done) end)
+				return
+			end
+			done(data, failed)
+		end)
+	end)
+end
+-- Up to four lines of a list, then how many more there are.
+function triage.lines(items: {string}): any
+	local out = {}
+	for i, text in items do
+		if i > 4 then table.insert(out, ui.node("text", {text = "另有 " .. tostring(#items - 4) .. " 项", role = "tern-projects.more-line"})); break end
+		table.insert(out, ui.node("text", {text = text, truncate = "end", title = text, role = "tern-projects.item-line"}))
+	end
+	return ui.el("div", {class = "tp-targets"}, out)
+end
+function triage.delete_confirmed(s: any, conf: any)
+	local previews = conf.previews or {}
+	if #previews == 0 or s.busy then return end
+	s.busy = true; conf.error = nil
+	local gone: {[string]: boolean}, kept: {string} = {}, {}
+	local reason = ""
+	local function finish()
+		s.busy = false; s.busy_label = nil; s.undo = nil
+		local shown, removed = s.confirm == conf, #previews - #kept
+		if #kept == 0 then
+			if shown then s.confirm = nil end
+			toast(s, "success", if #previews == 1 then "会话已永久删除" else "已永久删除 " .. tostring(removed) .. " 个会话")
+			if s.archived_picker then
+				local archived = s.archived_picker; s.archived_picker = nil
+				s.picker = archived
+				load_archived_page(s, archived, if archived.data.offset >= (archived.total or 1) - 1 then math.max(0, archived.data.offset - 50) else archived.data.offset)
+			end
+		elseif #previews == 1 then
+			if shown then conf.error = reason end
+			toast(s, "error", "没有删除这个会话", reason)
+		else
+			if shown then
+				conf.title = tostring(#kept) .. " 个会话没有删除"
+				conf.body = {c.note("已永久删除 " .. tostring(removed) .. " 个会话。下面的会话已保留："), triage.lines(kept)}
+				conf.buttons = {{id = "cancel", label = "关闭"}}
+				conf.focus = 1
+			end
+			toast(s, "error", tostring(#kept) .. " 个会话没有删除", "已永久删除 " .. tostring(removed) .. " 个。")
+		end
+		reload(s)
+		s.cx:render()
+	end
+	local function step(i: number)
+		local p = previews[i]
+		if not p then finish(); return end
+		s.busy_label = if #previews == 1 then "正在删除…" else "正在删除 " .. tostring(i) .. "/" .. tostring(#previews) .. "…"
+		s.cx:render()
+		if gone[p.uid] then step(i + 1); return end
+		triage.delete_one(p, 5, function(data, err)
+			if not live(s) then return end
+			if err then
+				reason = fmt.error(err)
+				table.insert(kept, p.title .. "：" .. reason)
+			else
+				for _, uid in (data or {}).deleted_uids or {} do gone[uid] = true end
+			end
+			step(i + 1)
+		end)
+	end
+	step(1)
+end
+function triage.confirm_deletes(s: any, chats: {any})
+	cancel_flow(s)
+	local conf: any = {kind = "delete", title = "永久删除所选的 " .. tostring(#chats) .. " 个会话？", focus = 1,
+		buttons = {{id = "cancel", label = "取消"}, {id = "delete-confirm", label = "永久删除", variant = "danger", disabled = true}}}
+	s.confirm = conf
+	local sent, checked = 0, 0
+	local found: {[number]: any}, kept: {string} = {}, {}
+	local function progress()
+		conf.body = {ui.el("div", {class = "tp-loading"}, {ui.node("spinner", {style = "ring"}), ui.el("span", {text = "正在检查将删除的内容… " .. tostring(checked) .. "/" .. tostring(#chats)})})}
+	end
+	local function show()
+		-- A chat that goes with another selected one is not deleted twice.
+		local owned: {[string]: boolean}, previews, titles, deps = {}, {}, {}, 0
+		for _, p in found do for _, id in p.dependent_ids or {} do owned[p.agent .. ":" .. id] = true end end
+		for i = 1, #chats do
+			local p = found[i]
+			if p and not owned[p.uid] then
+				table.insert(previews, p); table.insert(titles, p.title); deps += #(p.dependent_ids or {})
+			end
+		end
+		local body: {any} = {}
+		if #previews > 0 then
+			conf.title = "永久删除 " .. tostring(#previews) .. " 个会话？"
+			table.insert(body, c.note("这会删除它们的原始记录，无法撤销。只想隐藏它们时，改用归档。"))
+			if deps > 0 then table.insert(body, c.note("还会删除 " .. tostring(deps) .. " 个子代理或派生会话。", "warning")) end
+			table.insert(body, c.label("将删除", tostring(#previews)))
+			table.insert(body, triage.lines(titles))
+		else
+			conf.title = "所选会话都不能删除"
+		end
+		if #kept > 0 then
+			table.insert(body, c.label("不能删除，会保留", tostring(#kept)))
+			table.insert(body, triage.lines(kept))
+		end
+		conf.body = body
+		conf.previews = previews
+		conf.buttons = if #previews > 0
+			then {{id = "cancel", label = "取消"}, {id = "delete-confirm", label = "永久删除 " .. tostring(#previews) .. " 个", variant = "danger"}}
+			else {{id = "cancel", label = "关闭"}}
+	end
+	local function ask()
+		sent += 1
+		local i = sent
+		local chat = chats[i]
+		if not chat then return end
+		cli.request({op = "delete-preview", uid = chat.uid}, function(p, err)
+			if not live(s) or s.confirm ~= conf then return end
+			checked += 1
+			local title = chat.title or chat.uid
+			local why = if not p then err or "没有收到检查结果" elseif type(p.blocked_reason) == "string" then p.blocked_reason else nil
+			if why then table.insert(kept, title .. "：" .. fmt.error(why)) else p.title = title; found[i] = p end
+			if checked == #chats then show() else progress(); ask() end
+			s.cx:render()
+		end)
+	end
+	progress()
+	for _ = 1, 4 do ask() end
+end
 local function confirm_delete(s: any, chat: any)
 	cancel_flow(s)
-	s.delete_preview = nil
 	local function header(): any
 		return ui.el("div", {class = "tp-subject"}, {
 			ui.node("icon", {name = fmt.agent_icon(chat.agent), tone = fmt.agent_tone(chat.agent, s.settings.icon_style)}),
@@ -2263,12 +2418,13 @@ local function confirm_delete(s: any, chat: any)
 	local conf = s.confirm
 	request(s, {op = "delete-preview", uid = chat.uid}, function(data)
 		if s.confirm ~= conf then return end
-		s.delete_preview = data
+		data.title = chat.title or chat.uid
 		local body: {any} = {header()}
 		local blocked = type(data.blocked_reason) == "string"
 		if blocked then
 			table.insert(body, c.banner("blocked", "warning", "warn", data.blocked_reason))
 		else
+			conf.previews = {data}
 			table.insert(body, c.note("这会从 " .. fmt.agent_label(data.agent or chat.agent) .. " 删除原始会话，无法撤销。只想隐藏它时，改用归档。"))
 			local deps = #(data.dependent_ids or {})
 			local relation = if chat.agent == "omp" or chat.agent == "claude" then "子代理会话" elseif chat.agent == "opencode" then "派生会话" else "相关会话"
@@ -2596,16 +2752,7 @@ local function confirm_action(s: any, id: string)
 			toast(s, "success", "已忽略该目录", "可以在 设置 → 忽略的源目录 中撤销。")
 		end) end
 	elseif id == "delete-confirm" then
-		local p = s.delete_preview
-		if p and type(p.blocked_reason) ~= "string" then mutate(s, {op = "delete", uid = p.uid, expected_source = p.source, expected_version = p.version}, function()
-			s.confirm = nil; s.delete_preview = nil
-			toast(s, "success", "会话已永久删除")
-			if s.archived_picker then
-				local archived = s.archived_picker; s.archived_picker = nil
-				s.picker = archived
-				load_archived_page(s, archived, if archived.data.offset >= (archived.total or 1) - 1 then math.max(0, archived.data.offset - 50) else archived.data.offset)
-			end
-		end) end
+		triage.delete_confirmed(s, conf)
 	elseif id == "relink-confirm" then
 		local d = conf.data or {}
 		if type(d.from) == "string" and type(d.to) == "string" then
@@ -3453,6 +3600,7 @@ local function dock_view(s: any): any?
 				c.button("归档", "picks-archive", {variant = "primary", size = "sm", icon = "inbox"}),
 				c.button("移到项目…", "picks-move", {size = "sm", icon = "folder-go"}),
 				c.button("稍后提醒…", "picks-snooze", {size = "sm", icon = "clock"}),
+				c.button("永久删除…", "picks-delete…", {size = "sm", icon = "trash"}),
 				c.button("取消选择", "picks-clear", {size = "sm", icon = "x", title = "取消选择（Esc）"}),
 			}),
 		})})})
@@ -3646,7 +3794,7 @@ local panel: BlockDef<any> = {
 		end, function(state: any)
 			change_mode(state, "projects")
 		end)
-		s.live_hist = {}; s.heat = {}; s.drops = 0; s.clearing = {}; s.picked = {}; s.pick_anchor = nil
+		s.live_hist = {}; s.heat = {}; s.drops = 0; s.clearing = {}; s.picked = {}; s.pick_anchor = nil; s.viewers = {}
 		panels[s] = true
 		-- Tern calls `resize` only when the size changes, so a reloaded panel never hears of its width again.
 		s.cols = cx.cols
@@ -3676,7 +3824,11 @@ local panel: BlockDef<any> = {
 		if s.mode == "settings" then watch_shortcuts(s) end
 		refresh(s)
 		local function tick()
-			tern.timer(120000, function() if not live(s) then s.alive = false; return end; refresh(s, true); tick() end)
+			tern.timer(120000, function()
+				if not live(s) then s.alive = false; return end
+				if s.resting then s.refresh_due = true else refresh(s, true) end
+				tick()
+			end)
 		end
 		tick()
 		fig_wake(s)
@@ -3733,6 +3885,7 @@ local panel: BlockDef<any> = {
 		return result
 	end,
 	key = function(s, k, _cx)
+		triage.rest(s, false)
 		if k.name == "escape" and s.launch_pending then action(s, "cancel-launch", nil); return true end
 		if s.busy then
 			if k.name == "escape" then
@@ -3857,14 +4010,20 @@ local panel: BlockDef<any> = {
 			local ok, data = pcall(tern.json.decode, ev.value or "")
 			if ok and type(data) == "table" then
 				s.live_payload = ev.value
-				record_live(s, data); s.live = data; stat_update(s); fig_wake(s)
-				-- Rows already read their state at render; only a change in 需要你 (or 工作中 while open) rebuilds them,
-				-- so the page and selection stay put otherwise. The drawer follows a selection that left.
-				if s.mode == "projects" and select(4, attention_chats(s)) ~= s.attention_sig then rebuild(s); follow_preview(s) end
-				cx:render()
+				record_live(s, data); s.live = data
+				if not s.resting then triage.show_live(s) end
 			end
 			return
 		end
+		if name == "action" and ev.act == "shown" then
+			local on, window = string.match(ev.value or "", "^([01]) (.+)$")
+			if window then
+				s.viewers[window] = if on == "1" then true else nil
+				triage.rest(s, next(s.viewers) == nil)
+			end
+			return
+		end
+		if name ~= "action" then triage.rest(s, false) end
 		if name == "action" and ev.act == "project-drop" then
 			-- Tern hides a dropped name until its row changes: a new key shows it at once, moved or refused.
 			s.drops += 1

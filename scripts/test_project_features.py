@@ -1907,8 +1907,10 @@ do
     check(dview ~= nil and dock_button(ms, "归档") ~= nil and dock_button(ms, "移到项目…") ~= nil and dock_button(ms, "取消选择") ~= nil, "picks dock has 归档, 移到项目… and 取消选择 buttons")
 
     -- Right-click menu on a picked row with >= 2 picks offers only picks actions; other rows normal menu.
-    local bulk_ids = {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear"}
-    check(same_list(menu_id_list(ms, k_claude_pin), {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear", "-", "copy"}) and same_list(menu_id_list(ms, k_plain), {"picks-archive", "picks-move", "picks-snooze", "-", "picks-clear", "-", "copy"}), "picked row native menu lists the bulk entries plus the standard 复制 entry")
+    local bulk_ids = {"picks-archive", "picks-move", "picks-snooze", "-", "picks-delete…", "-", "picks-clear"}
+    local bulk_native = table.clone(bulk_ids)
+    table.insert(bulk_native, "-"); table.insert(bulk_native, "copy")
+    check(same_list(menu_id_list(ms, k_claude_pin), bulk_native) and same_list(menu_id_list(ms, k_plain), bulk_native), "picked row native menu lists the bulk entries plus the standard 复制 entry")
     local pin_menu_entries = menu_entries_of(ms, k_claude_pin)
     local last_menu_entry = pin_menu_entries[#pin_menu_entries]
     check(type(last_menu_entry) == "table" and last_menu_entry.label == "复制", "picked row native menu ends with the row labelled 复制")
@@ -2494,6 +2496,109 @@ cur_t.cb()
 flush()
 check(ts2.gen > gen_before_fire, "firing current snooze timer reloads")
 snoozed_list = nil
+
+-- Permanent deletion: one chat or several, each looked at again right before it goes.
+do
+    local function dtext(st)
+        local out = {}
+        for _, n in layer_nodes(st) do if n.props and type(n.props.text) == "string" then table.insert(out, n.props.text) end end
+        return table.concat(out, "\n")
+    end
+    local blocked, deps, targets, failures = {}, {}, {}, {}
+    local version, log = 0, {}
+    local orig = modules.cli.request
+    modules.cli.request = function(payload, cb, ...)
+        if payload.op == "delete-preview" then
+            version += 1
+            local agent, id = string.match(payload.uid, "^([^:]+):(.+)$")
+            cb({uid = payload.uid, agent = agent, source = "src:" .. id, version = "v" .. tostring(version), targets = targets[payload.uid] or {"file:" .. id}, dependent_ids = deps[payload.uid] or {}, blocked_reason = blocked[payload.uid] or nullish}, nil)
+        elseif payload.op == "delete" then
+            table.insert(log, payload.uid .. "@" .. payload.expected_version)
+            local err = table.remove(failures, 1)
+            if err and err ~= "" then cb(nil, err) else
+                local uids = {payload.uid}
+                for _, id in deps[payload.uid] or {} do table.insert(uids, "omp:" .. id) end
+                cb({ok = true, deleted_uids = uids}, nil)
+            end
+        else return orig(payload, cb, ...) end
+    end
+    local ds = panel.init(cx, {"projects", "/tmp/proj"}, nil); flush()
+    ds.expanded["project:1"] = true; ds.more["project:1"] = true
+    fire(ds, "reload"); flush()
+    local function pick(...) ds.picked = {}; for _, uid in {...} do ds.picked[uid] = true end; table.clear(log); table.clear(toasts); fire(ds, "picks-delete…") end
+
+    blocked["claude:c1"] = "正在运行"
+    check(dock_button(ds, "永久删除…") == nil, "one selected chat keeps its own dock")
+    pick("omp:done1", "omp:cut1", "claude:c1")
+    check(ds.confirm ~= nil and ds.confirm.title == "永久删除 2 个会话？" and #log == 0, "the dialog counts what can go and deletes nothing yet")
+    check(string.find(dtext(ds), "Claude 会话：正在运行", 1, true) ~= nil, "the dialog names the chat that stays and why")
+    fire(ds, "confirm", "cancel")
+    check(ds.confirm == nil and #log == 0, "cancelling deletes nothing")
+
+    pick("omp:done1", "omp:cut1")
+    failures = {"Chat or owned source data changed; obtain a fresh deletion preview and confirm again"}
+    fire(ds, "confirm", "delete-confirm")
+    check(ds.busy == true and #log == 1, "a voided preview waits before the next look")
+    timers[#timers].cb(); flush()
+    check(#log == 3 and log[1] ~= log[2] and string.match(log[2], "^[^@]+") == string.match(log[1], "^[^@]+"), "the same chat is retried with a fresh preview, then the next one goes")
+    check(ds.confirm == nil and ds.busy == false and toasts[#toasts].text == "已永久删除 2 个会话", "success closes the dialog and says how many went")
+
+    deps["omp:done1"] = {"plain1"}
+    pick("omp:done1", "omp:plain1")
+    check(ds.confirm.title == "永久删除 1 个会话？" and string.find(dtext(ds), "还会删除 1 个子代理或派生会话。", 1, true) ~= nil, "a chat that goes with another is listed once")
+    fire(ds, "confirm", "delete-confirm"); flush()
+    check(#log == 1, "and deleted once")
+    deps["omp:done1"] = nil
+
+    pick("omp:done1", "omp:cut1")
+    targets["omp:cut1"] = {"file:cut1", "file:new-child"}
+    fire(ds, "confirm", "delete-confirm"); flush()
+    check(#log == 1 and ds.confirm ~= nil and ds.confirm.title == "1 个会话没有删除" and string.find(dtext(ds), "中断的：确认后会话内容有变化", 1, true) ~= nil, "a chat that would now remove more than was confirmed stays")
+    fire(ds, "confirm", "cancel")
+    targets["omp:cut1"] = nil
+
+    ds.picked = {}; table.clear(log)
+    fire(ds, "delete-permanently…", fmt.pct("project:1:omp:done1"))
+    check(ds.confirm ~= nil and ds.confirm.title == "永久删除该会话？", "one chat keeps its own dialog")
+    failures = {"disk failed"}
+    fire(ds, "confirm", "delete-confirm"); flush()
+    check(#log == 1 and ds.busy == false and ds.confirm ~= nil and ds.confirm.error == "Disk failed", "a failure stays in the dialog")
+    fire(ds, "confirm", "delete-confirm"); flush()
+    check(#log == 2 and ds.confirm == nil and toasts[#toasts].text == "会话已永久删除", "a second try closes it")
+    modules.cli.request = orig
+end
+
+-- A sidebar no window shows rests: it neither repaints nor refreshes until it is shown.
+do
+    local renders = 0
+    local rcx = table.clone(cx)
+    rcx.render = function() renders += 1 end
+    table.clear(timers)
+    local rs = panel.init(rcx, {"projects", "/tmp/proj"}, nil); flush()
+    local tick
+    for _, t in timers do if t.ms == 120000 then tick = t end end
+    local function send(act, value) panel.event(rs, {ev = "action", id = "main", act = act, value = value}, rcx) end
+    send("live-state", {{key = "omp-live1", state = "working"}})
+    rs.fig_timer.cb() -- the index run's own fast timer ends here
+    check(rs.fig_timer.ms == 1000, "a shown sidebar repaints each second while a chat runs")
+    send("shown", "1 a"); send("shown", "0 a")
+    local loop = rs.fig_timer
+    renders = 0
+    loop.cb()
+    send("live-state", {{key = "omp-live1", state = "waiting_input"}})
+    check(renders == 0 and rs.fig_timer == nil, "a hidden sidebar does not repaint")
+    table.clear(requests); table.clear(timers)
+    tick.cb(); flush()
+    check(#requests == 0 and #timers == 1 and timers[1].ms == 120000, "nor refresh, but its clock goes on")
+    send("shown", "1 b"); flush()
+    check(renders > 0 and last_request("snapshot") ~= nil and rs.live[1].state == "waiting_input" and rs.order[1] == "h:attention", "shown again, it catches up at once")
+    send("shown", "0 a")
+    check(rs.resting == false, "another window still shows it")
+    send("shown", "0 b")
+    check(rs.resting == true, "no window shows it")
+    panel.key(rs, {name = "down"}, rcx)
+    check(rs.resting == false, "a key wakes it")
+end
 
 print("Project features (panel): " .. tostring(assertions) .. " assertions passed (no model or network)")
 

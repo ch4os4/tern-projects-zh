@@ -38,16 +38,7 @@ pub fn execute(db_path: &Path, home: &Path, from: &str, to: &str) -> Result<Valu
         crate::harnesses::help_has_flag(&help, "--virtual"),
         "当前 OMP 的 mv 不支持 --virtual：更新 OMP 后再重新关联目录"
     );
-    let mut command =
-        crate::gitstatus::command(&omp.path, &["mv", "--virtual", &from_key, &to_key]);
-    command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("PI_CODING_AGENT_DIR", home.join(".omp/agent"));
-    if home.is_dir() {
-        command.current_dir(home);
-    }
-    let output = crate::gitstatus::run_command(command, &omp.path, LIMIT)?;
+    let output = run_omp(home, &omp.path, &["mv", "--virtual", &from_key, &to_key])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let last = stderr
@@ -68,6 +59,19 @@ pub fn execute(db_path: &Path, home: &Path, from: &str, to: &str) -> Result<Valu
     );
     lib.relocate(&from_key, &to_key)?;
     Ok(json!({"ok": true, "left": left}))
+}
+
+/// Run an OMP command on `home`'s own store, whatever store this process would use.
+pub(crate) fn run_omp(home: &Path, omp: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let mut command = crate::gitstatus::command(omp, args);
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PI_CODING_AGENT_DIR", home.join(".omp/agent"));
+    if home.is_dir() {
+        command.current_dir(home);
+    }
+    crate::gitstatus::run_command(command, omp, LIMIT)
 }
 
 /// Transcripts of the OMP chats indexed under `root`; subagents travel with their chat.

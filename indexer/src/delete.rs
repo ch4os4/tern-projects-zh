@@ -44,7 +44,7 @@ pub fn preview(db_path: &Path, home: &Path, uid: &str) -> Result<Value> {
         let blocked = if matches!(plan.operation, Operation::Native(_)) {
             None
         } else {
-            require_idle(home, &chat.agent)
+            require_closed(home, &chat, &plan)
                 .err()
                 .map(|e| format!("{e:#}"))
         };
@@ -89,7 +89,7 @@ pub fn execute(
         "Chat or owned source data changed; obtain a fresh deletion preview and confirm again"
     );
     if !matches!(plan.operation, Operation::Native(_)) {
-        require_idle(home, &chat.agent)?;
+        require_closed(home, &chat, &plan)?;
     }
     // A malformed durable library must fail before any irreversible source operation.
     let _library = crate::library::Library::open(db_path)?;
@@ -403,7 +403,77 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
         .is_some())
 }
 
-fn require_idle(home: &Path, agent: &str) -> Result<()> {
+/// Only the chat being deleted has to be closed where its harness can say who has it open. Where it
+/// cannot, every process on the store must stop.
+fn require_closed(home: &Path, chat: &Chat, plan: &Plan) -> Result<()> {
+    let idle = require_idle(home, &chat.agent, &plan.ids);
+    if chat.agent != "omp" || idle.is_ok() || !omp_released(home, &plan.ids)? {
+        return idle;
+    }
+    // An OMP from before leases still holds its transcript open.
+    #[cfg(windows)]
+    if let Some(path) = chat.source.strip_prefix("omp:") {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .context("会话文件正被其他程序打开，关闭那个程序后再删除")?;
+    }
+    Ok(())
+}
+
+/// Ask OMP which of these sessions a running OMP owns. False: this OMP cannot tell.
+fn omp_released(home: &Path, ids: &[String]) -> Result<bool> {
+    let Ok(Some(omp)) = crate::harnesses::discover(home, "omp") else {
+        return Ok(false);
+    };
+    // An OMP without this subcommand would take its words as a prompt, so its help is read first.
+    let supported = omp
+        .verify_subcommand(&["session"])
+        .is_ok_and(|help| help.contains("lease") && crate::harnesses::help_has_flag(&help, "--json"));
+    if !supported {
+        return Ok(false);
+    }
+    let mut args = vec!["session", "lease", "--json", "--"];
+    args.extend(ids.iter().map(String::as_str));
+    let output = crate::relocate::run_omp(home, &omp.path, &args)?;
+    ensure!(
+        output.status.success(),
+        "OMP 无法确认这个会话是否正在运行（{}）",
+        output.status
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout)
+        .context("无法识别 OMP 返回的会话占用结果")?;
+    for (key, reason) in [
+        ("held", "这个会话正在 OMP 里运行，先关闭它再删除"),
+        ("unknown", "OMP 无法确认这个会话是否正在运行"),
+    ] {
+        let listed = answer
+            .get(key)
+            .and_then(Value::as_array)
+            .context("无法识别 OMP 返回的会话占用结果")?;
+        ensure!(listed.is_empty(), "{reason}");
+    }
+    Ok(true)
+}
+
+/// The session a running Claude Code has open, from the record it keeps per process. A record
+/// older than the process belongs to an earlier one with the same id.
+/// shortcut: Windows only, where the history.jsonl rewrite can keep other writers out; elsewhere
+/// every Claude process must stop. Lift it once that rewrite takes Claude's own lock.
+#[cfg(windows)]
+fn claude_session(home: &Path, pid: u32, process_start: u64) -> Option<String> {
+    let text = std::fs::read_to_string(home.join(format!(".claude/sessions/{pid}.json"))).ok()?;
+    let record: Value = serde_json::from_str(&text).ok()?;
+    if record.get("startedAt")?.as_u64()? / 1000 < process_start {
+        return None;
+    }
+    record.get("sessionId")?.as_str().map(str::to_owned)
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn require_idle(home: &Path, agent: &str, ids: &[String]) -> Result<()> {
     use sysinfo::{ProcessRefreshKind, RefreshKind, System};
     let system = System::new_with_specifics(
         RefreshKind::new().with_processes(ProcessRefreshKind::everything()),
@@ -460,6 +530,16 @@ fn require_idle(home: &Path, agent: &str) -> Result<()> {
         }
         if agent == "cursor" {
             bail!("Quit Cursor completely before permanently deleting a chat (process {pid} is running)");
+        }
+        #[cfg(windows)]
+        if agent == "claude" {
+            if let Some(open) = claude_session(home, pid.as_u32(), process.start_time()) {
+                ensure!(
+                    !ids.contains(&open),
+                    "这个会话正在 Claude Code 里运行，先关闭它再删除"
+                );
+                continue;
+            }
         }
         let env = process.environ();
         let get = |key: &str| {

@@ -233,6 +233,25 @@ fire("focus", {pane = 3, tab = 3}, cx)
 check(#created == 1 and created[1].opts.ratio == 0.25, "a new tab's sidebar opens at the remembered share")
 check(kv["sidebar-share"] == 0.25, "the focus that creates a sidebar does not store its share")
 
+-- Only the sidebar of the tab in view is shown; the others are told to rest, each once.
+local function shown()
+    local out = {}
+    for _, e in sent do if e.act == "shown" then out[e.pane] = string.sub(e.value, 1, 2) end end
+    sent = {}
+    return out
+end
+fire("focus", {pane = 1, tab = 1}, cx)
+sent = {}
+fire("focus", {pane = 2, tab = 2}, cx)
+local vis = shown()
+check(vis[100] == "0 " and vis[200] == "1 ", "moving to another tab rests the old sidebar and wakes the new one")
+fire("focus", {pane = 200, tab = 2}, cx)
+check(next(shown()) == nil, "focus inside the same tab sends nothing")
+focused = 1
+poll()
+vis = shown()
+check(vis[100] == "1 " and vis[200] == "0 ", "the poll corrects a tab change no focus event told")
+
 -- Prompt routes: only a focused live panel of this window may ask the window to open a
 -- prompt, ask an agent or interrupt it.
 local r

@@ -156,8 +156,11 @@ pub(super) fn prepare(home: &Path, chat: &Chat) -> Result<super::Plan> {
                 .iter()
                 .any(|removed| removed.is_dir() && path.starts_with(removed));
             if owned_child && path.extension().is_some_and(|e| e == "jsonl") && path.is_file() {
-                targets.push(path.to_string_lossy().into_owned());
                 let content = std::fs::read_to_string(path)?;
+                if chat.agent == "omp" && is_change_log(path, &content) {
+                    continue;
+                }
+                targets.push(path.to_string_lossy().into_owned());
                 if chat.agent == "omp" {
                     let id = omp_session_id(&content)?;
                     if !ids.contains(&id) {
@@ -233,8 +236,14 @@ fn validate_dependent_inventory(
         }
     } else if path.extension().is_some_and(|extension| extension == "jsonl") {
         safe_path(&p.root, path, false)?;
-        stamps.insert(path.to_path_buf());
-        let id = omp_session_id(&std::fs::read_to_string(path)?)?;
+        // The header alone names a transcript, and running chats keep appending to theirs: neither the
+        // rest of the file nor its time belongs to this confirmation. A new file changes its folder's time.
+        let head = head(path)?;
+        if is_change_log(path, &head) {
+            return Ok(());
+        }
+        let id = omp_session_id(&head)
+            .with_context(|| format!("Unverifiable OMP transcript {}", path.display()))?;
         ensure!(
             id == target || !p.ids.contains(&id),
             "Ambiguous child-session identity: {id} also exists outside the owned deletion targets at {}; refusing deletion",
@@ -242,6 +251,42 @@ fn validate_dependent_inventory(
         );
     }
     Ok(())
+}
+
+/// The first two records: a title slot and the session header.
+fn head(path: &Path) -> Result<String> {
+    use std::io::BufRead;
+    let mut text = String::new();
+    let mut records = 0;
+    for line in std::io::BufReader::new(std::fs::File::open(path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        text.push_str(&line);
+        text.push('\n');
+        records += 1;
+        if records == 2 {
+            break;
+        }
+    }
+    Ok(text)
+}
+
+/// OMP logs a chat's file edits in `changes.jsonl` beside its subagent transcripts. The log names
+/// no session; a subagent called "changes" still starts with a title or session record.
+fn is_change_log(path: &Path, text: &str) -> bool {
+    path.file_name().is_some_and(|name| name == "changes.jsonl")
+        && text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .is_some_and(|record| {
+                matches!(
+                    record.get("type").and_then(Value::as_str),
+                    Some("change" | "call" | "commit")
+                )
+            })
 }
 
 pub(super) fn owns_source(plan: &Plan, agent: &str, source: &str) -> bool {
@@ -547,6 +592,22 @@ pub(super) fn history_stamps(p: &Plan, stamps: &mut BTreeSet<PathBuf>) -> Result
 pub(super) fn execute(p: &Plan, revalidate: impl FnOnce() -> Result<()>) -> Result<()> {
     let mut done = Vec::new();
     let result = (|| -> Result<()> {
+        // Other Claude processes append prompts to history.jsonl. Keep them out from the check below
+        // until the new file is in place; Claude keeps a prompt it could not save and writes it later.
+        #[cfg(windows)]
+        let _writers_out = p
+            .rewrites
+            .iter()
+            .map(|(path, _)| {
+                use std::os::windows::fs::OpenOptionsExt;
+                const SHARE_READ_AND_DELETE: u32 = 0x1 | 0x4;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(SHARE_READ_AND_DELETE)
+                    .open(path)
+                    .with_context(|| format!("{} is being written; try again", path.display()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         // Prepare replacement files and acquire the history write lock before any source removal.
         let mut prepared = Vec::new();
         for (path, bytes) in &p.rewrites {
@@ -647,7 +708,8 @@ pub(super) fn verify(p: &Plan) -> Result<()> {
     }
     for (path, expected) in &p.rewrites {
         ensure!(
-            std::fs::read(path)? == *expected,
+            // Claude may have appended a newer prompt since.
+            std::fs::read(path)?.starts_with(expected),
             "History rewrite did not persist: {}",
             path.display()
         );

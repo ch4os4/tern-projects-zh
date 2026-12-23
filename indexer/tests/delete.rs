@@ -6,7 +6,11 @@ use std::{
 };
 const BIN: &str = env!("CARGO_BIN_EXE_tern-projects");
 fn call(db: &Path, home: &Path, request: Value) -> std::process::Output {
+    call_on(db, home, &std::env::var_os("PATH").unwrap_or_default(), request)
+}
+fn call_on(db: &Path, home: &Path, path: &std::ffi::OsStr, request: Value) -> std::process::Output {
     let mut child = Command::new(BIN)
+        .env("PATH", path)
         .env("TERN_PROJECTS_HOME", home)
         .arg("--db")
         .arg(db)
@@ -861,35 +865,204 @@ fn claude_deletes_exact_session_history_without_touching_neighbors() {
     );
 }
 
-#[cfg(unix)]
+/// A process its harness's name identifies, on `home`'s store.
+struct Harness(std::process::Child);
+impl Harness {
+    fn start(temp: &Path, home: &Path, agent: &str) -> Self {
+        // Preserve the system executable's signature on macOS. Copying /bin/sleep to a
+        // different name can be killed by code-signing enforcement between the two checks.
+        // The harness identity is in argv[0], as it is for a script-based CLI.
+        #[cfg(unix)]
+        let mut command = {
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new("/bin/sleep");
+            command.arg0(temp.join(agent)).arg("60");
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let exe = temp.join(format!("{agent}.exe"));
+            let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(system.join("PING.EXE"), &exe).unwrap();
+            let mut command = Command::new(exe);
+            command.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+            command
+        };
+        command
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env_remove("PI_CONFIG_DIR")
+            .env_remove("OMP_PROFILE")
+            .env_remove("PI_PROFILE")
+            .env_remove("XDG_DATA_HOME");
+        match agent {
+            "claude" => command.env("CLAUDE_CONFIG_DIR", home.join(".claude")),
+            _ => command.env("PI_CODING_AGENT_DIR", home.join(format!(".{agent}/agent"))),
+        };
+        Self(command.spawn().unwrap())
+    }
+    fn running(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// An OMP whose `session lease` prints `answer` and logs the ids it was asked about.
+fn fake_omp_lease(home: &Path, answer: &Path, asked: &Path) -> std::ffi::OsString {
+    let bin = home.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'omp v0.0.0-test'; exit 0; fi\nif [ \"$2\" = --help ]; then echo 'Usage: omp session ACTION'; echo '  lease'; echo '      --json  Print lists'; exit 0; fi\necho \"$*\" >> '{}'\ncat '{}'\n",
+            asked.display(),
+            answer.display()
+        );
+        let path = bin.join("omp");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap()
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "@echo off\r\nif \"%~1\"==\"--help\" (\r\n  echo omp v0.0.0-test\r\n  exit /b 0\r\n)\r\nif \"%~2\"==\"--help\" (\r\n  echo Usage: omp session ACTION\r\n  echo   lease\r\n  echo       --json  Print lists\r\n  exit /b 0\r\n)\r\n>>\"{}\" echo(%*\r\ntype \"{}\"\r\n",
+            asked.display(),
+            answer.display()
+        );
+        std::fs::write(bin.join("omp.cmd"), script).unwrap();
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        std::env::join_paths([bin, system]).unwrap()
+    }
+}
+
+#[test]
+fn running_omp_only_protects_the_session_it_owns() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let target = seed(&home, "omp", "target");
+    let neighbor = seed(&home, "omp", "neighbor");
+    let bytes = std::fs::read(&target).unwrap();
+    index(&db, &home);
+    let answer = temp.path().join("answer.json");
+    let asked = temp.path().join("asked.txt");
+    let mut omp = Harness::start(temp.path(), &home, "omp");
+    let request = json!({"op":"delete-preview","uid":"omp:target"});
+    let ask = |path: &std::ffi::OsStr| -> Value {
+        let output = call_on(&db, &home, path, request.clone());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // Without an OMP that can say who owns a session, any running OMP blocks.
+    let p = ask(std::ffi::OsStr::new(""));
+    assert!(p["blocked_reason"].as_str().is_some_and(|r| r.contains("Stop")), "{p}");
+
+    let path = fake_omp_lease(&home, &answer, &asked);
+    for owned in [r#"{"held":["target"],"unknown":[]}"#, r#"{"held":[],"unknown":["target"]}"#, "not json"] {
+        std::fs::write(&answer, owned).unwrap();
+        let p = ask(&path);
+        assert!(p["blocked_reason"].is_string(), "{owned}: {p}");
+        assert!(!call_on(&db, &home, &path, deletion(&p)).status.success(), "{owned}");
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    }
+
+    std::fs::write(&answer, r#"{"held":[],"unknown":[]}"#).unwrap();
+    #[cfg(windows)]
+    {
+        let open = std::fs::File::open(&target).unwrap();
+        let p = ask(&path);
+        assert!(p["blocked_reason"].is_string(), "an open transcript is in use: {p}");
+        drop(open);
+    }
+    let p = ask(&path);
+    assert!(p["blocked_reason"].is_null(), "{p}");
+    let output = call_on(&db, &home, &path, deletion(&p));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!target.exists());
+    assert!(neighbor.exists());
+    assert!(omp.running(), "fixture process exited before deletion");
+    assert!(std::fs::read_to_string(&asked).unwrap().contains("lease --json -- target"));
+}
+
+#[cfg(windows)]
+#[test]
+fn running_claude_only_protects_the_session_it_has_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let root = home.join(".claude");
+    let project = root.join("projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(root.join("sessions")).unwrap();
+    for id in ["target", "neighbor"] {
+        std::fs::write(project.join(format!("{id}.jsonl")), format!("{}\n", json!({"type":"user","sessionId":id,"cwd":home,"timestamp":"2024-06-01T12:00:00Z","message":{"role":"user","content":"Synthetic Claude fixture"}}))).unwrap();
+    }
+    let history = root.join("history.jsonl");
+    let kept = "{\"sessionId\":\"neighbor\",\"display\":\"keep\"}\n";
+    std::fs::write(&history, format!("{{\"sessionId\":\"target\",\"display\":\"delete\"}}\n{kept}")).unwrap();
+    index(&db, &home);
+    let mut claude = Harness::start(temp.path(), &home, "claude");
+    let blocked = |uid: &str| preview(&db, &home, uid)["blocked_reason"].is_string();
+    assert!(blocked("claude:target"), "a process without a record may have any session open");
+
+    let record = root.join(format!("sessions/{}.json", claude.0.id()));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let write = |started: u64| std::fs::write(&record, json!({"pid":claude.0.id(),"sessionId":"neighbor","startedAt":started}).to_string()).unwrap();
+    write(now - 86_400_000);
+    assert!(blocked("claude:target"), "a record older than the process is another process's");
+    write(now + 1000);
+    assert!(blocked("claude:neighbor"));
+    let p = preview(&db, &home, "claude:target");
+    assert!(p["blocked_reason"].is_null(), "{p}");
+    library(&db, &home, deletion(&p));
+    assert!(!project.join("target.jsonl").exists());
+    assert!(project.join("neighbor.jsonl").exists());
+    assert_eq!(std::fs::read_to_string(&history).unwrap(), kept);
+    assert!(claude.running(), "fixture process exited before deletion");
+}
+
+#[test]
+fn omp_change_logs_are_not_transcripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let target = seed(&home, "omp", "target");
+    let child = seed(&home, "omp", "child");
+    let neighbor = seed(&home, "omp", "neighbor");
+    let artifacts = target.with_extension("");
+    let neighbor_artifacts = neighbor.with_extension("");
+    for folder in [&artifacts, &neighbor_artifacts] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("changes.jsonl"), "{\"type\":\"change\",\"path\":\"a.rs\"}\n").unwrap();
+    }
+    std::fs::rename(&child, artifacts.join("child.jsonl")).unwrap();
+    index(&db, &home);
+    let p = preview(&db, &home, "omp:target");
+    assert!(p["blocked_reason"].is_null(), "{p}");
+    assert_eq!(p["dependent_ids"], json!(["child"]));
+    // Another chat that keeps writing does not void the confirmation.
+    std::fs::OpenOptions::new().append(true).open(&neighbor).unwrap().write_all(b"{\"type\":\"message\"}\n").unwrap();
+    library(&db, &home, deletion(&p));
+    assert!(!target.exists() && !artifacts.exists());
+    assert!(neighbor.exists() && neighbor_artifacts.join("changes.jsonl").exists());
+}
+
 #[test]
 fn active_process_with_matching_store_refuses_direct_deletion() {
-    use std::os::unix::process::CommandExt;
-    struct Process(std::process::Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let db = temp.path().join("index.sqlite");
     let source = seed(&home, "pi", "target");
     let bytes = std::fs::read(&source).unwrap();
     index(&db, &home);
-    // Preserve the system executable's signature on macOS. Copying /bin/sleep to a
-    // different name can be killed by code-signing enforcement between the two checks.
-    // The harness identity is in argv[0], as it is for a script-based CLI.
-    let mut process = Process(
-        Command::new("/bin/sleep")
-            .arg0(temp.path().join("pi"))
-            .arg("30")
-            .env("HOME", &home)
-            .env("PI_CODING_AGENT_DIR", home.join(".pi/agent"))
-            .spawn()
-            .unwrap(),
-    );
+    let mut process = Harness::start(temp.path(), &home, "pi");
     let p = preview(&db, &home, "pi:target");
     assert!(
         p["blocked_reason"]
@@ -899,10 +1072,7 @@ fn active_process_with_matching_store_refuses_direct_deletion() {
                 || reason.contains("stop")),
         "{p}"
     );
-    assert!(
-        process.0.try_wait().unwrap().is_none(),
-        "fixture process exited before deletion"
-    );
+    assert!(process.running(), "fixture process exited before deletion");
     assert!(!call(&db, &home, deletion(&p)).status.success());
     assert_eq!(std::fs::read(source).unwrap(), bytes);
 }

@@ -30,6 +30,10 @@ local seen_share: { [number]: number? } = {}
 -- Agent panes whose turn ended while another pane had focus: unread until the pane is focused.
 -- Each value names how the unseen turn ended: "done" or "failed".
 local unread: { [number]: string } = {}
+-- A sidebar in a tab this window does not show rests: it stops repainting and refreshing. Each
+-- window speaks for itself, so a sidebar another window shows stays awake.
+local WINDOW = tostring({}) .. "/" .. tostring(os.clock())
+local shown_sent: { [number]: boolean } = {}
 -- The sidebar is never dismissable; a closed pane comes back on the next focus.
 
 -- Look a pane up through the window's pane list: cx.session:pane(id) can return nil for a live pane.
@@ -39,6 +43,17 @@ local function find_pane(cx: WindowCx, id: number?): PaneInfo?
 		if p.pane == id then return p end
 	end
 	return nil
+end
+
+local function publish_shown(cx: WindowCx, tab: number)
+	for _, p in cx.session:panes() do
+		if p.block == KIND and p.exited == nil and p.tab ~= nil then
+			local shown = p.tab == tab
+			if shown_sent[p.pane] ~= shown and pcall(function()
+				cx.session:event(p.pane, { ev = "action", id = "main", act = "shown", value = (if shown then "1 " else "0 ") .. WINDOW })
+			end) then shown_sent[p.pane] = shown end
+		end
+	end
 end
 
 local function share(): number
@@ -282,6 +297,7 @@ end
 tern.on("focus", function(ev, cx)
 	local tab = tab_id(cx, ev.tab)
 	ensure(cx, tab)
+	publish_shown(cx, tab)
 	remember_share(cx)
 	local p = find_pane(cx, ev.pane)
 	if p ~= nil and p.block ~= KIND and p.tab ~= nil then
@@ -302,6 +318,7 @@ end)
 -- the next tick. Restored panes are not in `ours`, so the pane's own id cannot be used.
 tern.on("pane_closed", function(ev, _cx)
 	ours[ev.pane] = nil
+	shown_sent[ev.pane] = nil
 	follow_sent[ev.pane] = nil
 	follow_warned[ev.pane] = nil
 	live_warned[ev.pane] = nil
@@ -449,8 +466,9 @@ local function publish_live(cx: WindowCx, listing: any)
 	-- A tab can be focused before its omp session file is known. The poll then becomes the
 	-- first moment the sidebar can resolve which chat to follow.
 	local focused = find_pane(cx, cx.session:focused())
-	if focused ~= nil and focused.block ~= KIND and focused.tab ~= nil then
-		follow_chat(cx, focused.tab, focused.pane, false)
+	if focused ~= nil and focused.tab ~= nil then
+		publish_shown(cx, focused.tab)
+		if focused.block ~= KIND then follow_chat(cx, focused.tab, focused.pane, false) end
 	end
 end
 
