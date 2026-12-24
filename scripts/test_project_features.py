@@ -2504,14 +2504,14 @@ do
         for _, n in layer_nodes(st) do if n.props and type(n.props.text) == "string" then table.insert(out, n.props.text) end end
         return table.concat(out, "\n")
     end
-    local blocked, deps, targets, failures = {}, {}, {}, {}
+    local blocked, deps, targets, failures, contents = {}, {}, {}, {}, {}
     local version, log = 0, {}
     local orig = modules.cli.request
     modules.cli.request = function(payload, cb, ...)
         if payload.op == "delete-preview" then
             version += 1
             local agent, id = string.match(payload.uid, "^([^:]+):(.+)$")
-            cb({uid = payload.uid, agent = agent, source = "src:" .. id, version = "v" .. tostring(version), targets = targets[payload.uid] or {"file:" .. id}, dependent_ids = deps[payload.uid] or {}, blocked_reason = blocked[payload.uid] or nullish}, nil)
+            cb({uid = payload.uid, agent = agent, source = "src:" .. id, source_version = contents[payload.uid] or "w1", version = "v" .. tostring(version), targets = targets[payload.uid] or {"file:" .. id}, dependent_ids = deps[payload.uid] or {}, blocked_reason = blocked[payload.uid] or nullish}, nil)
         elseif payload.op == "delete" then
             table.insert(log, payload.uid .. "@" .. payload.expected_version)
             local err = table.remove(failures, 1)
@@ -2556,6 +2556,13 @@ do
     check(#log == 1 and ds.confirm ~= nil and ds.confirm.title == "1 个会话没有删除" and string.find(dtext(ds), "中断的：确认后会话内容有变化", 1, true) ~= nil, "a chat that would now remove more than was confirmed stays")
     fire(ds, "confirm", "cancel")
     targets["omp:cut1"] = nil
+
+    pick("omp:done1", "omp:cut1")
+    contents["omp:cut1"] = "w2"
+    fire(ds, "confirm", "delete-confirm"); flush()
+    check(#log == 1 and ds.confirm ~= nil and string.find(dtext(ds), "中断的：确认后会话内容有变化", 1, true) ~= nil, "a chat written to after the confirmation stays")
+    fire(ds, "confirm", "cancel")
+    contents["omp:cut1"] = nil
 
     ds.picked = {}; table.clear(log)
     fire(ds, "delete-permanently…", fmt.pct("project:1:omp:done1"))

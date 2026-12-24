@@ -5,6 +5,7 @@ All notable changes to `tern-projects` will be documented in this file.
 ## [Unreleased] — tern-projects-zh
 
 ### Fixed
+- **刚用过的会话也能永久删除**: 会话在上次索引后有新内容时，以前会提示「Original source changed since indexing」，只能归档。现在直接按会话文件的当前内容检查。确认后会话又有变化时，仍会保留它。
 - **标签页多时不再卡顿**: 每个标签页都有一个侧栏，以前看不见的侧栏也在每秒重绘、定时刷新，标签页越多越卡。现在只有正在显示的侧栏工作，其他侧栏切换过去时立即更新。
 - **其他会话在运行时也能永久删除**: 以前只要有一个 OMP 或 Claude Code 进程开着，所有会话都只能归档。现在只检查要删除的会话是否正在运行。Claude Code 的这项改进只在 Windows 上生效；OMP 需要支持 `omp session lease`。
 - **自动 ACP 不再丢掉启动参数**: Tern 的 `agents.auto_acp` 开启时，Claude Code 和 Codex 的新会话以前收不到项目的默认模型，Claude Code 有多个附加目录时只收到第一个。现在模型和全部附加目录都会传入；Windows 上目录名含中文时，也用 Tern 的聊天界面打开。遇到 Tern 聊天界面不支持的参数，或者附加目录、模型名含有 `$`、反引号或双引号时，会改用工具自己的终端界面打开。

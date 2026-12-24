@@ -1154,3 +1154,33 @@ fn omp_clean_wal_history_deletes_without_a_false_stale_confirmation() {
     let conn = rusqlite::Connection::open(&history_path).unwrap();
     assert_eq!(conn.query_row("SELECT session_id FROM history", [], |r| r.get::<_, String>(0)).unwrap(), "neighbor");
 }
+
+#[test]
+fn a_chat_written_after_indexing_is_deletable_until_it_changes_again() {
+    fn append(file: &Path) {
+        let line = json!({"type":"message","timestamp":1002,"message":{"role":"user","content":[{"type":"text","text":"Written later"}]}});
+        writeln!(std::fs::OpenOptions::new().append(true).open(file).unwrap(), "{line}").unwrap();
+    }
+    for agent in ["omp", "pi"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let db = temp.path().join("index.sqlite");
+        let target = seed(&home, agent, "target");
+        index(&db, &home);
+        append(&target);
+        let uid = format!("{agent}:target");
+        let first = preview(&db, &home, &uid);
+        assert!(first["blocked_reason"].is_null(), "{first}");
+
+        append(&target);
+        let refused = call(&db, &home, deletion(&first));
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("obtain a fresh"));
+        assert!(target.exists());
+
+        let second = preview(&db, &home, &uid);
+        assert_ne!(first["source_version"], second["source_version"]);
+        assert_eq!(library(&db, &home, deletion(&second))["ok"], true);
+        assert!(!target.exists());
+    }
+}

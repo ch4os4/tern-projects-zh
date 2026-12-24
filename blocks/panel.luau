@@ -2297,7 +2297,7 @@ function triage.delete_one(seen: any, tries: number, done: (any?, string?) -> ()
 	cli.request({op = "delete-preview", uid = seen.uid}, function(p, err)
 		if err or not p then done(nil, err or "没有收到检查结果"); return end
 		if type(p.blocked_reason) == "string" then done(nil, p.blocked_reason); return end
-		if p.source ~= seen.source or table.concat(p.targets or {}, "\n") ~= table.concat(seen.targets or {}, "\n") then
+		if p.source ~= seen.source or p.source_version ~= seen.source_version or table.concat(p.targets or {}, "\n") ~= table.concat(seen.targets or {}, "\n") then
 			done(nil, "确认后会话内容有变化，已保留。"); return
 		end
 		cli.request({op = "delete", uid = p.uid, expected_source = p.source, expected_version = p.version}, function(data, failed)

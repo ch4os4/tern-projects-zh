@@ -37,8 +37,8 @@ struct Plan {
 
 /// A read-only preflight, including exact owned paths/keys and source-dependent chat IDs.
 pub fn preview(db_path: &Path, home: &Path, uid: &str) -> Result<Value> {
-    let chat = lookup(db_path, uid)?;
-    let inspected = prepare(home, &chat).and_then(|plan| {
+    let mut chat = lookup(db_path, uid)?;
+    let inspected = prepare(home, &mut chat).and_then(|plan| {
         validate_cached_dependents(db_path, &chat, &plan)?;
         let version = token(&chat, &plan)?;
         let blocked = if matches!(plan.operation, Operation::Native(_)) {
@@ -63,7 +63,7 @@ pub fn preview(db_path: &Path, home: &Path, uid: &str) -> Result<Value> {
         Err(e) => (vec![], vec![], chat.version.clone(), Some(format!("{e:#}"))),
     };
     Ok(
-        json!({"uid":chat.uid,"agent":chat.agent,"title":chat.title,"source":chat.source,
+        json!({"uid":chat.uid,"agent":chat.agent,"title":chat.title,"source":chat.source,"source_version":chat.version,
         "version":version,"targets":targets,"dependent_ids":ids,"blocked_reason":blocked}),
     )
 }
@@ -77,12 +77,12 @@ pub fn execute(
     expected_version: &str,
 ) -> Result<Value> {
     let _lock = crate::operation_lock(db_path)?;
-    let chat = lookup(db_path, uid)?;
+    let mut chat = lookup(db_path, uid)?;
     ensure!(
         chat.source == expected_source,
         "Chat source changed; obtain a fresh deletion preview"
     );
-    let plan = prepare(home, &chat)?;
+    let plan = prepare(home, &mut chat)?;
     validate_cached_dependents(db_path, &chat, &plan)?;
     ensure!(
         token(&chat, &plan)? == expected_version,
@@ -132,17 +132,16 @@ fn adapter(agent: &str) -> Result<Box<dyn crate::adapters::Adapter>> {
     })
 }
 
-fn prepare(home: &Path, chat: &Chat) -> Result<Plan> {
+/// Inspects the source as it is now and sets `chat.version` to that. The index may lag behind a
+/// chat that was just used; the token still voids a preview when the source changes after it.
+fn prepare(home: &Path, chat: &mut Chat) -> Result<Plan> {
     let mut source_adapter = adapter(&chat.agent)?;
     let candidate = source_adapter
         .candidates(home)?
         .into_iter()
         .find(|c| c.source == chat.source)
         .context("Original source is missing or no longer listable; refresh the index")?;
-    ensure!(
-        candidate.version == chat.version,
-        "Original source changed since indexing; refresh before previewing deletion"
-    );
+    chat.version.clone_from(&candidate.version);
     let parsed = source_adapter
         .parse(home, &candidate)?
         .context("Original source can no longer be parsed; refusing deletion")?;
