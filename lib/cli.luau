@@ -71,6 +71,8 @@ function cli.request(payload: any, cb: (data: any?, err: string?) -> (), should_
 		workspaces = 180000,
 		["junk-delete"] = 60000,
 		prs = 120000,
+		-- Waits for the user to choose.
+		["folder-pick"] = 1800000,
 	}
 	spawn({ "library" }, timeouts[payload.op] or 15000, encoded, function(data, err)
 		if payload.op == "delete" and err == "超时" then

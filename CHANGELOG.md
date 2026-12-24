@@ -20,6 +20,7 @@ All notable changes to `tern-projects` will be documented in this file.
 - **OMP subagent transcripts**: task-tool subagents write their transcripts one level deeper, inside the spawning session's companion folder (`<session-stem>/<Agent>.jsonl`), where the depth-2 scan never reached them — invisible in search and preview while their files kept growing on disk. The indexer now walks that level, reads the `parentSession` record for attribution (schema v4 adds the `parent` column and migrates existing databases), titles the row after its spawn prompt — the only text that ever says what the agent was asked to do — and pins each transcript directly beneath its spawning chat in project cards with a tree connector (├─ / └─), newest first. Recents keeps listing conversations only, so a busy parent no longer floods the list with one row per subagent; deletion accepts the nested depth and the existing dependent-inventory still covers the companion folder.
 
 ### Added
+- **Windows 用资源管理器选择项目目录**: 点「新建项目」会直接弹出资源管理器的目录选择窗口，从当前标签页的目录开始；表单里的「添加目录…」也用这个窗口。窗口打不开时改用面板内的目录浏览器。
 - **「工作中」读数和列表**: 顶部读数由「运行中」改为「工作中」，只统计正在干活的 agent。数字大于 0 时点击它，或从「面板选项…」里选「显示工作中的会话」，就能在「需要你」下面展开这些会话；不在面板已载入会话里的工作中的 agent 会单独列出数量。
 - **失败标记**: 一轮出错的会话在还没看过时显示「失败」，收起的项目行也会优先提示「失败」。打开会话、聚焦它的窗格或等 agent 重新工作后，标记消失。
 - **标为未读与标为已读**: 会话右键菜单新增「标为未读」和「标为已读」。手动标的未读会进入「需要你」，重载插件和重启后仍保留；打开会话会自动清除它。

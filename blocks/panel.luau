@@ -1267,7 +1267,8 @@ local function open_editor(s: any, p: any?)
 	s.editor = editor.new(p)
 	s.editor.origin_mode = s.mode
 	local draft = s.editor
-	if not p and s.ctx_cwd ~= "" then
+	if not p and tern.runtime.os == "windows" then triage.pick_folder(s, nil)
+	elseif not p and s.ctx_cwd ~= "" then
 		request(s, {op = "folders", path = s.ctx_cwd, cwd = s.ctx_cwd, offset = 0, limit = 1}, function(data)
 			if s.editor == draft and #draft.folders == 0 then editor.add_folder(draft, data.path) end
 		end, "prefill", function() end)
@@ -1307,6 +1308,32 @@ local function browse(s: any, path: string?, opts: any?)
 		s.cx:render()
 	end)
 	s.cx:render()
+end
+-- Adds a folder to the open project form: Explorer's own dialog on Windows, the built-in browser
+-- elsewhere and when that dialog fails. The dialog is a separate window the form does not block,
+-- so its answer goes to the project form open by then.
+function triage.pick_folder(s: any, start: string?)
+	local from = start or s.ctx_cwd
+	local function built_in()
+		editor.open_browser(s.editor, from)
+		s.cx:frame({{"focus", NULL}})
+		browse(s, from)
+	end
+	if tern.runtime.os ~= "windows" then built_in(); return end
+	if s.folder_dialog then toast(s, "info", "目录选择窗口已经打开"); return end
+	s.folder_dialog = true
+	cli.request({op = "folder-pick", path = from, cwd = s.ctx_cwd}, function(data, err)
+		s.folder_dialog = false
+		local d = s.editor
+		if not live(s) or not d or d.browser then return end
+		if err then
+			toast(s, "error", "无法用资源管理器选择目录", fmt.error(err))
+			built_in()
+			return
+		end
+		if type(data.path) == "string" then editor.add_folder(d, data.path) end
+		s.cx:render(); focus_editor_field(s)
+	end)
 end
 local function browse_more(s: any)
 	local d = s.editor
@@ -1408,10 +1435,8 @@ local function editor_intent(s: any, intent: string?, value: string?)
 	if intent == "cancel" then s.editor = nil; s.tokens.prefill = (s.tokens.prefill or 0) + 1; s.cx:frame({{"focus", NULL}}); return end
 	if intent == "browse" then
 		-- Start beside the primary folder: related folders usually share its parent.
-		local start = if d.folders[1] then (string.match(d.folders[1], "^(.+)/[^/]+/?$") or d.folders[1]) else nil
-		editor.open_browser(d, start)
-		s.cx:frame({{"focus", NULL}})
-		browse(s, start)
+		local parent = if tern.runtime.os == "windows" then "^(.+\\)[^\\]+$" else "^(.+)/[^/]+/?$"
+		triage.pick_folder(s, if d.folders[1] then (string.match(d.folders[1], parent) or d.folders[1]) else nil)
 		return
 	end
 	if intent == "model" then

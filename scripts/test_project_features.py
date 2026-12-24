@@ -2600,6 +2600,55 @@ do
     check(rs.resting == false, "a key wakes it")
 end
 
+-- Windows picks project folders in Explorer's dialog; a failed dialog falls back to the built-in browser.
+do
+    tern.runtime.os = "windows"
+    local ws = panel.init(cx, {"projects", "C:\\work\\app"}, nil); flush()
+    local function dialogs()
+        local out = {}
+        for i = #pending, 1, -1 do
+            if pending[i].payload.op == "folder-pick" then table.insert(out, 1, table.remove(pending, i)) end
+        end
+        return out
+    end
+    table.clear(requests)
+    fire(ws, "create")
+    local first = dialogs()
+    check(#first == 1 and first[1].payload.path == "C:\\work\\app" and last_request("folders") == nil, "新建项目 opens the dialog in the tab's folder and adds nothing by itself")
+    fire(ws, "editor", "cancel")
+    table.clear(toasts)
+    fire(ws, "create")
+    check(#dialogs() == 0 and toasts[1].text == "目录选择窗口已经打开", "an open dialog is not opened twice")
+    first[1].cb({path = "D:\\code\\demo"}, nil)
+    check(ws.editor.folders[1] == "D:\\code\\demo" and ws.editor.name.text == "demo" and ws.editor.browser == nil, "the chosen folder joins the open form and names it")
+
+    fire(ws, "editor", "add-folder")
+    local second = dialogs()
+    check(#second == 1 and second[1].payload.path == "D:\\code\\", "添加目录… starts beside the primary folder")
+    second[1].cb({path = nullish}, nil)
+    check(#ws.editor.folders == 1 and ws.editor.browser == nil, "cancelling the dialog changes nothing")
+
+    fire(ws, "editor", "add-folder")
+    dialogs()[1].cb(nil, "error: 当前会话没有可用的桌面")
+    check(ws.editor.browser ~= nil and last_request("folders").path == "D:\\code\\", "a failed dialog opens the built-in browser")
+    table.clear(pending)
+
+    ws.editor = nil
+    fire(ws, "create")
+    table.clear(requests)
+    dialogs()[1].cb(nil, "error: 当前会话没有可用的桌面")
+    check(ws.editor.browser ~= nil and last_request("folders").path == "C:\\work\\app", "a failed dialog for a new project lists the tab's folder")
+    table.clear(pending)
+    ws.editor = nil
+    fire(ws, "create")
+    local late = dialogs()[1]
+    fire(ws, "editor", "cancel")
+    late.cb({path = "D:\\code\\late"}, nil)
+    check(ws.editor == nil, "an answer after the form closed is dropped")
+    table.clear(pending)
+    tern.runtime.os = "linux"
+end
+
 print("Project features (panel): " .. tostring(assertions) .. " assertions passed (no model or network)")
 
 '''

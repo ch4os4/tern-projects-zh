@@ -18,6 +18,10 @@ sysinfo = "0.30"
 base64 = "0.22"
 sha2 = "0.10"
 
+# Same version sysinfo already brings in.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 tempfile = "3"
 

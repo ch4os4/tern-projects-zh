@@ -84,6 +84,10 @@ pub enum Request {
         offset: i64,
         limit: i64,
     },
+    FolderPick {
+        path: String,
+        cwd: String,
+    },
     Harnesses,
     LaunchPlan {
         harness: String,

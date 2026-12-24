@@ -16,6 +16,7 @@ mod prs;
 mod db;
 mod adapters;
 mod library;
+mod folder_dialog;
 mod relocate;
 mod junk;
 mod sessions;
@@ -373,6 +374,7 @@ fn run_library(db_path: &Path, home: &Path) -> Result<serde_json::Value> {
         Request::ProjectPin { key, pinned } => library::Library::open(db_path)?.pin_project(&key, pinned),
         Request::ProjectOrder { keys, pinned } => library::Library::open(db_path)?.order_projects(&keys, pinned),
         Request::Folders { path, cwd, offset, limit } => library::folders(&path, &cwd, home, offset, limit),
+        Request::FolderPick { path, cwd } => folder_dialog::pick(library::expand(&path, &cwd, home).ok().as_deref()),
         Request::Harnesses => harnesses::list(home),
         Request::LaunchPlan { harness, project_id, cwd } => {
             let (folders, default_harness, default_model) = match (project_id, cwd) {
