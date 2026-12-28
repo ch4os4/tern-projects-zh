@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -43,10 +43,22 @@ pub(crate) fn run(program: &Path, args: &[&str], limit: Duration) -> Result<Outp
 /// has exited, each pipe's readers get their own one second to drain; a descendant
 /// holding the pipes open never blocks the result, which keeps the exit status
 /// when known (worst case about two seconds after the exit).
-pub(crate) fn run_command(mut command: Command, program: &Path, limit: Duration) -> Result<Output> {
+pub(crate) fn run_command(command: Command, program: &Path, limit: Duration) -> Result<Output> {
+    run_input(command, program, Vec::new(), limit)
+}
+
+/// Like `run_command`, with `input` on the child's stdin when there is any.
+pub(crate) fn run_input(mut command: Command, program: &Path, input: Vec<u8>, limit: Duration) -> Result<Output> {
+    if !input.is_empty() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command
         .spawn()
         .with_context(|| format!("cannot run {}", program.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A child that stops early closes the pipe; its exit status tells why.
+        thread::spawn(move || stdin.write_all(&input));
+    }
     let stdout_chunks = chunks(child.stdout.take());
     let stderr_chunks = chunks(child.stderr.take());
     let deadline = Instant::now() + limit;

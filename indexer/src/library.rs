@@ -141,6 +141,16 @@ pub enum Request {
         root: String,
         token: String,
     },
+    /// Write a commit plan for a repository's uncommitted changes with OMP's commit role; read-only.
+    CommitPlan {
+        root: String,
+    },
+    /// Make the confirmed commits while the changes still match `token`.
+    CommitApply {
+        root: String,
+        token: String,
+        commits: Vec<crate::commits::Commit>,
+    },
 }
 
 // Option<Value> cannot distinguish an absent field from an explicit JSON null.

@@ -18,6 +18,7 @@ mod adapters;
 mod library;
 mod folder_dialog;
 mod relocate;
+mod commits;
 mod junk;
 mod sessions;
 mod harnesses;
@@ -412,6 +413,8 @@ fn run_library(db_path: &Path, home: &Path) -> Result<serde_json::Value> {
         Request::Relocate { from, to } => relocate::execute(db_path, home, &from, &to),
         Request::JunkCheck { root } => junk::check(db_path, home, &root),
         Request::JunkDelete { root, token } => junk::delete(db_path, home, &root, &token),
+        Request::CommitPlan { root } => commits::plan(db_path, home, &root),
+        Request::CommitApply { root, token, commits } => commits::apply(&root, &token, &commits),
     }
 }
 

@@ -63,6 +63,10 @@ pub fn execute(db_path: &Path, home: &Path, from: &str, to: &str) -> Result<Valu
 
 /// Run an OMP command on `home`'s own store, whatever store this process would use.
 pub(crate) fn run_omp(home: &Path, omp: &Path, args: &[&str]) -> Result<std::process::Output> {
+    crate::gitstatus::run_command(omp_command(home, omp, args), omp, LIMIT)
+}
+
+pub(crate) fn omp_command(home: &Path, omp: &Path, args: &[&str]) -> std::process::Command {
     let mut command = crate::gitstatus::command(omp, args);
     command
         .env("HOME", home)
@@ -71,7 +75,7 @@ pub(crate) fn run_omp(home: &Path, omp: &Path, args: &[&str]) -> Result<std::pro
     if home.is_dir() {
         command.current_dir(home);
     }
-    crate::gitstatus::run_command(command, omp, LIMIT)
+    command
 }
 
 /// Transcripts of the OMP chats indexed under `root`; subagents travel with their chat.

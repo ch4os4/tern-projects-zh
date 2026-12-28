@@ -1538,6 +1538,103 @@ fire(s, "copy-path", fmt.pct("project:1"))
 fire(s, "copy-branch", fmt.pct("project:1"))
 check(copied_texts[1] == "/tmp/proj" and copied_texts[2] == "main b", "project copy uses first folder and s.git branch")
 
+-- AI 提交… goes through no chat: the backend writes the plan, a dialog shows it, and only its button commits.
+do
+    check(not menu_has(s, "project:1", "ai-commit…"), "a project without uncommitted files offers no AI commit")
+    s.git["/tmp/proj"] = {branch = "main b", dirty = 3}
+    local entry = menu_entry(s, "project:1", "ai-commit…")
+    check(entry ~= nil and entry.label == "AI 提交…", "uncommitted files add AI 提交… to the project menu")
+    local live_before = s.live
+    local plan = {token = "t1", branch = "main", model = "mock/commit-1", commits = {
+        {subject = "feat(calc): 新增除法", body = "除数由调用方保证不为 0。", files = {"src/calc.py", "tests/test_calc.py"}},
+        {subject = "docs: 补充用法", body = "", files = {"README.md"}},
+    }, left_out = {{path = ".env.local", reason = "疑似密钥，内容没有发给模型"}}}
+    local function start(live_panes)
+        if s.confirm then fire(s, "confirm", "cancel") end
+        flush()
+        fire(s, "live-state", live_panes)
+        table.clear(requests); table.clear(toasts); opened = {}
+        fire(s, "ai-commit…", fmt.pct("project:1"))
+    end
+    local function take(op)
+        for i, job in pending do if job.payload.op == op then return table.remove(pending, i) end end
+    end
+    local function button(id)
+        for _, b in s.confirm.buttons do if b.id == id then return b end end
+    end
+
+    for _, state in {"working", "waiting_input"} do
+        start({{key = "omp-done1", state = "idle", here = true, cwd = "/tmp/proj"}, {key = "omp-plain1", state = state, here = true, cwd = "/tmp/proj"}})
+        check(s.confirm == nil and #requests == 0 and #toasts == 1 and toasts[1].text == "这个会话还在忙", "while a chat of the project is " .. state .. " it only says so")
+    end
+    start({
+        {key = "omp-done1", state = "idle"},
+        {key = "claude --resume c1", state = "idle", here = true},
+        {key = "omp-plain1", state = "exited", here = true, cwd = "/tmp/proj"},
+        {key = "omp-cut1", state = "idle", here = true, cwd = "/tmp/project-b"},
+    })
+    check(s.confirm == nil and #requests == 0 and #toasts == 1 and toasts[1].text == "当前标签页没有这个项目的 OMP 会话", "without a running OMP chat of the project in this tab it only says so")
+
+    -- A new chat is in no list until the next index: its folder tells its project.
+    local idle = {{key = "omp-done1", state = "working"}, {key = "omp-fresh1", state = "idle", here = true, cwd = "/tmp/proj/src"}}
+    start(idle)
+    local job = take("commit-plan")
+    check(job ~= nil and job.payload.root == "/tmp/proj" and #requests == 1 and #opened == 0, "an idle chat in this tab lets the backend plan; no chat is asked or opened")
+    check(dialog_text(s, "commit 模型正在写提交方案…") and button("commit-confirm").disabled == true, "the dialog waits with nothing to confirm")
+    fire(s, "confirm", "commit-confirm")
+    check(take("commit-apply") == nil, "the disabled button commits nothing")
+    job.cb(plan, nil)
+    check(s.confirm.title == "提交到 main？" and button("commit-confirm").label == "提交 2 个", "the plan asks before committing, and names the branch")
+    for _, text in {"feat(calc): 新增除法", "除数由调用方保证不为 0。", "tests/test_calc.py", "docs: 补充用法", "README.md", ".env.local：疑似密钥，内容没有发给模型", "mock/commit-1"} do
+        check(dialog_text(s, text), "the plan shows " .. text)
+    end
+    check(#requests == 1, "showing a plan commits nothing")
+    fire(s, "confirm", "commit-confirm")
+    job = take("commit-apply")
+    check(job ~= nil and job.payload.root == "/tmp/proj" and job.payload.token == "t1" and job.payload.commits == plan.commits, "confirming sends the plan that was shown")
+    s.git_at["/tmp/proj"] = os.time()
+    table.clear(requests)
+    job.cb({done = 2}, nil)
+    check(s.confirm == nil and #toasts == 1 and toasts[1].level == "success" and toasts[1].text == "已提交 2 个", "a finished commit closes the dialog and says how many")
+    flush()
+    local asked = false
+    for _, payload in requests do if payload.op == "git-status" and table.find(payload.roots, "/tmp/proj") then asked = true end end
+    check(asked, "the uncommitted badge is read again at once")
+
+    s.git["/tmp/proj"] = {branch = "main b", dirty = 3}
+    start(idle)
+    job = take("commit-plan")
+    fire(s, "confirm", "cancel")
+    job.cb(plan, nil)
+    check(s.confirm == nil, "a plan that arrives after cancelling opens nothing")
+
+    start(idle)
+    take("commit-plan").cb(nil, "Error: OMP 没有可用的 commit 角色模型。")
+    check(dialog_text(s, "OMP 没有可用的 commit 角色模型。") and button("commit-confirm") == nil, "a failed plan tells why and offers no commit")
+
+    start(idle)
+    take("commit-plan").cb({token = "t2", branch = nullish, model = nullish, commits = {}, left_out = plan.left_out}, nil)
+    check(s.confirm.title == "没有改动可提交" and dialog_text(s, ".env.local") and button("commit-confirm") == nil, "a plan without commits only names what it left out")
+
+    start(idle)
+    take("commit-plan").cb({token = "t3", branch = nullish, model = "mock/commit-1", commits = {plan.commits[1]}, left_out = {}}, nil)
+    check(s.confirm.title == "提交到 游离的 HEAD？" and button("commit-confirm").label == "提交" and not dialog_text(s, "不提交"), "one commit on a detached HEAD says so")
+    fire(s, "confirm", "commit-confirm")
+    take("commit-apply").cb(nil, "Error: 写好方案后，文件又有改动。")
+    check(s.confirm ~= nil and s.busy == false and dialog_text(s, "写好方案后，文件又有改动。"), "a refused plan stays open with the reason")
+
+    start(idle)
+    take("commit-plan").cb(plan, nil)
+    fire(s, "confirm", "commit-confirm")
+    table.clear(toasts)
+    take("commit-apply").cb({done = 1, error = "lint failed"}, nil)
+    check(s.confirm.title == "只提交了 1 个" and dialog_text(s, "docs: 补充用法") and not dialog_text(s, "feat(calc)") and dialog_text(s, "lint failed"), "a commit refused halfway names what is left and why")
+    check(button("commit-confirm") == nil and #toasts == 1 and toasts[1].level == "error", "and it cannot be confirmed twice")
+    fire(s, "confirm", "cancel"); flush()
+    fire(s, "live-state", live_before)
+    s.git["/tmp/proj"] = {branch = "main b"}
+end
+
 fire(s, "mode", "settings"); flush()
 settings.project_order = {"project:1"}
 s.settings.project_order = {"project:1"}

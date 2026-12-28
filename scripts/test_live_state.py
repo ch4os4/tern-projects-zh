@@ -65,7 +65,7 @@ local panes = {
 }
 local agents = {{pane = 1, state = "working"}, {pane = 2, state = "waiting_input"}}
 local listing = {
-    panes = {{pane = 1, omp_session_file = "/s/omp-aaa.jsonl"}},
+    panes = {{pane = 1, omp_session_file = "/s/omp-aaa.jsonl", cwd = "/a/repo"}},
     sessions = {
         {name = "会话一", tabs = {{id = 1, blocks = {{id = 100, live = true, program = KIND}, {id = 1, live = true, program = "omp", title = "标题一"}}}}},
         {name = "会话二", tabs = {{id = 2, blocks = {{id = 200, live = true, program = KIND}, {id = 2, live = true, program = "claude", args = {"--resume", "bbb"}, title = "标题二"}}}}},
@@ -173,6 +173,7 @@ check(got[100] and got[200], "every sidebar receives live state")
 check(entry(got[100], "/s/omp-aaa.jsonl").here == true and entry(got[100], "/s/omp-aaa.jsonl").state == "working", "a chat in the sidebar's own tab is marked here")
 check(entry(got[100], "claude --resume bbb").here == nil and entry(got[100], "claude --resume bbb").state == "waiting_input", "a chat in another session reaches the sidebar, not marked here")
 check(entry(got[200], "claude --resume bbb").here == true and entry(got[200], "/s/omp-aaa.jsonl").here == nil, "here follows each sidebar's tab")
+check(entry(got[100], "/s/omp-aaa.jsonl").cwd == "/a/repo" and entry(got[200], "/s/omp-aaa.jsonl").cwd == nil and entry(got[200], "claude --resume bbb").cwd == nil, "only an OMP chat in the sidebar's own tab carries its folder")
 check(entry(got[100], KIND) == nil, "sidebar panes are not listed")
 poll()
 check(next(take("live-state")) == nil, "an unchanged listing sends nothing")

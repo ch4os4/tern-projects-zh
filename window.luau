@@ -416,9 +416,11 @@ local function publish_live(cx: WindowCx, listing: any)
 		end
 	end
 	local file_of: { [number]: string } = {}
+	local folder_of: { [number]: string } = {} -- of OMP chats
 	for _, p in (listing.panes or {}) :: { any } do
 		if type(p.pane) == "number" and type(p.omp_session_file) == "string" and p.omp_session_file ~= "" then
 			file_of[p.pane] = p.omp_session_file
+			if type(p.cwd) == "string" then folder_of[p.pane] = p.cwd end
 		end
 	end
 	local all: { { key: string, state: string?, tab: number?, pane: number } } = {}
@@ -446,7 +448,7 @@ local function publish_live(cx: WindowCx, listing: any)
 		if p.block == KIND and p.exited == nil and p.tab ~= nil then
 			local entries: { any } = {}
 			for _, e in all do
-				table.insert(entries, { key = e.key, state = e.state, here = if e.tab == p.tab then true else nil, unread = if unread[e.pane] then true else nil, failed = if unread[e.pane] == "failed" then true else nil })
+				table.insert(entries, { key = e.key, state = e.state, here = if e.tab == p.tab then true else nil, cwd = if e.tab == p.tab then folder_of[e.pane] else nil, unread = if unread[e.pane] then true else nil, failed = if unread[e.pane] == "failed" then true else nil })
 			end
 			local value = tern.json.encode(entries)
 			if live_sent[p.pane] ~= value then

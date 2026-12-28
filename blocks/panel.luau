@@ -603,7 +603,7 @@ local function mutate(s: any, payload: any, done: ((any) -> ())?, on_err: ((stri
 	if s.busy then return end
 	local conf, p = s.confirm, s.picker
 	-- A dragged row has already moved: a banner coming and going would shift the list under the pointer.
-	local verb = if payload.op == "project-order" then nil elseif payload.op == "delete" then "正在删除…" elseif payload.op == "project-remove" then "正在删除…" elseif payload.op == "source-ignore" then "正在忽略…" elseif payload.op == "source-unignore" then "正在取消忽略…" elseif payload.op == "relocate" then "正在重新关联…" elseif payload.op == "junk-delete" then "正在移到回收站…" elseif payload.assignment then "正在移动…" elseif payload.archived == false or payload.op == "root-unhide" then "正在恢复…" else "正在保存…"
+	local verb = if payload.op == "project-order" then nil elseif payload.op == "delete" then "正在删除…" elseif payload.op == "project-remove" then "正在删除…" elseif payload.op == "source-ignore" then "正在忽略…" elseif payload.op == "source-unignore" then "正在取消忽略…" elseif payload.op == "relocate" then "正在重新关联…" elseif payload.op == "junk-delete" then "正在移到回收站…" elseif payload.op == "commit-apply" then "正在提交…" elseif payload.assignment then "正在移动…" elseif payload.archived == false or payload.op == "root-unhide" then "正在恢复…" else "正在保存…"
 	s.busy = true; s.busy_label = verb
 	if conf then conf.error = nil end
 	if p then p.message = nil; p.busy_label = verb end
@@ -2115,6 +2115,8 @@ local function menu_entries(s: any, key: string): {string}
 		local pin = if row.ref._pin then "unpin-project" else "pin-project"
 		local entries = {"new-chat", "new-chat-with…"}
 		if #pr_list(s, row.ref) > 0 then table.insert(entries, "open-pr…") end
+		local repo = s.git[first_folder(row.ref) or ""]
+		if repo and type(repo.dirty) == "number" and repo.dirty > 0 then table.insert(entries, "ai-commit…") end
 		table.insert(entries, "-")
 		table.insert(entries, pin)
 		if project_beside(s, key, -1) then table.insert(entries, "move-up") end
@@ -2177,6 +2179,7 @@ local MENU_META: {[string]: any} = {
 	["search-options"] = {label = "搜索选项…", icon = "sliders", hint = {"shift", "f10"}},
 	["panel-options"] = {label = "面板选项…", icon = "sliders"},
 	["new-chat-with…"] = {label = "新建会话，指定工具…", icon = "sparkle", hint = {"shift", if tern.runtime.os == "macos" then "cmd" else "ctrl", "n"}},
+	["ai-commit…"] = {label = "AI 提交…", icon = "wand"},
 	["open-pr…"] = {label = "打开拉取请求…", icon = "branch"},
 	["pin-project"] = {label = "置顶项目", icon = "pin"},
 	["unpin-project"] = {label = "取消置顶", icon = "pin"},
@@ -2989,6 +2992,25 @@ local function confirm_action(s: any, id: string)
 	elseif id == "idle-confirm" then
 		cancel_flow(s)
 		triage.save_idle(s, conf.data.minutes)
+	elseif id == "commit-confirm" then
+		local d = conf.data
+		mutate(s, {op = "commit-apply", root = d.root, token = d.token, commits = d.commits}, function(data)
+			s.git_at[d.root] = nil -- the badge counts what was just committed
+			if type(data.error) ~= "string" then
+				if s.confirm == conf then s.confirm = nil end
+				toast(s, "success", "已提交 " .. tostring(data.done) .. " 个", if #d.commits == 1 then d.commits[1].subject else nil)
+				return
+			end
+			local title = "只提交了 " .. tostring(data.done) .. " 个"
+			if s.confirm == conf then
+				local rest = {}
+				for i = data.done + 1, #d.commits do table.insert(rest, d.commits[i].subject) end
+				conf.title = title
+				conf.body = {c.label("没有提交", tostring(#rest)), triage.lines(rest), c.note(data.error, "error")}
+				conf.buttons = {{id = "cancel", label = "关闭"}}; conf.focus = 1
+			end
+			toast(s, "error", title, data.error)
+		end)
 	elseif id == "delete-confirm" then
 		triage.delete_confirmed(s, conf)
 	elseif id == "relink-confirm" then
@@ -3073,6 +3095,57 @@ local function chat_action(s: any, act: string, chat: any)
 		end
 	elseif act == "delete-permanently…" then confirm_delete(s, chat) end
 end
+-- 「AI 提交…」 goes through no chat: the backend hands the diff to OMP's commit role, this dialog shows the
+-- plan, and only its button commits. The project's OMP chat in this tab must be there and idle, so that no
+-- half-finished edit is committed.
+function triage.ai_commit(s: any, p: any)
+	local root, found, busy = first_folder(p) or "", false, false
+	for _, entry in s.live :: {any} do
+		if type(entry.cwd) == "string" and entry.state ~= "exited" and path_at_or_under(entry.cwd, root) then
+			found = true
+			busy = busy or (entry.state or "idle") ~= "idle"
+		end
+	end
+	if not found then toast(s, "info", "当前标签页没有这个项目的 OMP 会话", "先打开做这些改动的会话，再选「AI 提交…」。"); return end
+	if busy then toast(s, "info", "这个会话还在忙", "等它空闲后，再选「AI 提交…」。"); return end
+	cancel_flow(s)
+	local conf: any = {kind = "commit", title = "AI 提交", focus = 1,
+		body = {ui.el("div", {class = "tp-loading"}, {ui.node("spinner", {style = "ring"}), ui.el("span", {text = "commit 模型正在写提交方案…"})})},
+		buttons = {{id = "cancel", label = "取消"}, {id = "commit-confirm", label = "提交", variant = "primary", disabled = true}}}
+	s.confirm = conf
+	request(s, {op = "commit-plan", root = root}, function(plan) triage.show_plan(conf, root, plan) end, "commit-plan", function(err)
+		conf.body = {c.note(fmt.error(err), "error")}
+		conf.buttons = {{id = "cancel", label = "关闭"}}
+	end)
+end
+function triage.show_plan(conf: any, root: string, plan: any)
+	local commits, left_out = plan.commits or {}, plan.left_out or {}
+	local body: {any} = {}
+	for i, commit in commits do
+		local files = {}
+		for _, path in commit.files do table.insert(files, ui.node("text", {text = path, truncate = "start", title = path, role = "tern-projects.path"})) end
+		table.insert(body, c.label("提交 " .. tostring(i), tostring(#files) .. " 个文件"))
+		table.insert(body, ui.node("text", {text = commit.subject, lines = 10, role = "tern-projects.subject-title"}))
+		if commit.body ~= "" then table.insert(body, c.note(commit.body)) end
+		table.insert(body, ui.el("div", {class = "tp-targets"}, files))
+	end
+	if #left_out > 0 then
+		local lines = {}
+		for _, left in left_out do table.insert(lines, c.note(left.path .. "：" .. left.reason)) end
+		table.insert(body, c.label("不提交", tostring(#left_out) .. " 个文件"))
+		table.insert(body, ui.el("div", {class = "tp-targets"}, lines))
+	end
+	conf.body = body
+	if #commits == 0 then
+		conf.title = "没有改动可提交"
+		conf.buttons = {{id = "cancel", label = "关闭"}}
+		return
+	end
+	table.insert(body, c.note("由 commit 模型 " .. plan.model .. " 生成。只在本地提交，不推送。", "muted"))
+	conf.title = "提交到 " .. (if type(plan.branch) == "string" then plan.branch else "游离的 HEAD") .. "？"
+	conf.data = {root = root, token = plan.token, commits = commits}
+	conf.buttons = {{id = "cancel", label = "取消"}, {id = "commit-confirm", label = if #commits == 1 then "提交" else "提交 " .. tostring(#commits) .. " 个", variant = "primary"}}
+end
 local function row_action(s: any, act: string, key: string)
 	if string.sub(act, 1, 6) == "picks-" then triage.picks_action(s, act); return end
 	if act == "search-options" or act == "panel-options" then open_menu(s, ""); return end
@@ -3085,6 +3158,7 @@ local function row_action(s: any, act: string, key: string)
 	local p = row.ref
 	if act == "new-chat" or act == "new-chat-with…" then new_chat(s, key, act == "new-chat-with…")
 	elseif act == "open-pr…" then pr_picker(s, key)
+	elseif act == "ai-commit…" then triage.ai_commit(s, p)
 	elseif act == "edit-project…" then open_editor(s, p)
 	elseif act == "pin-project" or act == "unpin-project" then
 		local on = act == "pin-project"
