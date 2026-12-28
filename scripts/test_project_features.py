@@ -21,6 +21,23 @@ local function node(kind, props, children)
 end
 local nullish = {}
 local kv = {["tpzh-expanded-folders"] = {["project:1"] = true}}
+-- What `tern inspect` lists; `tern close` takes a pane out of it, and its tab once that is empty.
+local listing, closed, close_fails = {panes = {}, sessions = {}}, {}, nil
+function run_tern(argv, cb)
+    if argv[2] == "inspect" then cb({status = 0, stdout = listing, stderr = ""}); return end
+    if argv[2] ~= "close" then error("unexpected process: " .. table.concat(argv, " ")) end
+    if close_fails then cb({status = 1, stdout = "", stderr = close_fails}); return end
+    table.insert(closed, argv[3])
+    for i = #listing.panes, 1, -1 do if tostring(listing.panes[i].pane) == argv[3] then table.remove(listing.panes, i) end end
+    for _, s in listing.sessions do
+        for t = #s.tabs, 1, -1 do
+            local blocks = s.tabs[t].blocks
+            for b = #blocks, 1, -1 do if tostring(blocks[b].id) == argv[3] then table.remove(blocks, b) end end
+            if #blocks == 0 then table.remove(s.tabs, t) end
+        end
+    end
+    cb({status = 0, stdout = "", stderr = ""})
+end
 local opened = {}
 local pane_list = {{pane = 1}}
 tern = {
@@ -33,6 +50,8 @@ tern = {
     getenv = function() return nil end,
     now = function() return 1 end,
     timer = function(ms, cb) local t = {ms = ms, cb = cb, cancelled = false}; t.cancel = function() t.cancelled = true end; table.insert(timers, t); return t end,
+    log = {warn = function() end},
+    process = {run = function(argv, _, cb) run_tern(argv, cb) end},
     kv = {get = function(key) return kv[key] end, set = function(key, value) kv[key] = value end},
 }
 local function session(uid, id, agent, title, extra)
@@ -2505,13 +2524,16 @@ do
         return table.concat(out, "\n")
     end
     local blocked, deps, targets, failures, contents = {}, {}, {}, {}, {}
+    local sources, held = {}, {}
     local version, log = 0, {}
     local orig = modules.cli.request
     modules.cli.request = function(payload, cb, ...)
         if payload.op == "delete-preview" then
             version += 1
             local agent, id = string.match(payload.uid, "^([^:]+):(.+)$")
-            cb({uid = payload.uid, agent = agent, source = "src:" .. id, source_version = contents[payload.uid] or "w1", version = "v" .. tostring(version), targets = targets[payload.uid] or {"file:" .. id}, dependent_ids = deps[payload.uid] or {}, blocked_reason = blocked[payload.uid] or nullish}, nil)
+            local answer = {uid = payload.uid, agent = agent, source = agent .. ":" .. (sources[payload.uid] or "/tmp/omp/" .. id .. ".jsonl"), source_version = contents[payload.uid] or "w1", version = "v" .. tostring(version), targets = targets[payload.uid] or {"file:" .. id}, dependent_ids = deps[payload.uid] or {}, blocked_reason = blocked[payload.uid] or nullish}
+            if held[payload.uid] and held[payload.uid](answer) then answer.open = true; answer.blocked_reason = "这个会话正在 OMP 里运行，先关闭它再删除" end
+            cb(answer, nil)
         elseif payload.op == "delete" then
             table.insert(log, payload.uid .. "@" .. payload.expected_version)
             local err = table.remove(failures, 1)
@@ -2572,6 +2594,100 @@ do
     check(#log == 1 and ds.busy == false and ds.confirm ~= nil and ds.confirm.error == "Disk failed", "a failure stays in the dialog")
     fire(ds, "confirm", "delete-confirm"); flush()
     check(#log == 2 and ds.confirm == nil and toasts[#toasts].text == "会话已永久删除", "a second try closes it")
+
+    -- A chat that is open: its panes close first, then it goes, and no sidebar stays on it.
+    local KIND = "tern-projects-zh.panel"
+    local function tab(id, ...)
+        local blocks = {}
+        for _, b in {...} do
+            table.insert(blocks, {id = b[1], program = b[2] or "pwsh.exe"})
+            table.insert(listing.panes, {pane = b[1], program = b[2] or "pwsh.exe", args = b[4] or {}, omp_session_file = b[3] or nullish})
+        end
+        return {id = id, blocks = blocks}
+    end
+    local function runs(pane) for _, p in listing.panes do if p.pane == pane then return true end end return false end
+    local function lists(st, uid) for _, row in st.rows do if row.kind == "session" and row.ref.uid == uid then return true end end return false end
+    local function wait_over() for i = #timers, 1, -1 do if timers[i].ms == 400 then local t = table.remove(timers, i); t.cb(); return true end end return false end
+    local function open_dialog(uid) table.clear(log); table.clear(closed); table.clear(toasts); fire(ds, "delete-permanently…", fmt.pct("project:1:" .. uid)) end
+    local function button() return ds.confirm.buttons[2] and ds.confirm.buttons[2].id .. "/" .. ds.confirm.buttons[2].label end
+
+    pane_list = {{pane = 1}, {pane = 2}}
+    local cx2 = table.clone(cx); cx2.pane = 2
+    local far = panel.init(cx2, {"projects", "/tmp/proj"}, nil); flush()
+    far.expanded["project:1"] = true; far.more["project:1"] = true; fire(far, "reload"); flush()
+    listing.panes = {}
+    listing.sessions = {{tabs = {
+        tab(10, {1, KIND}, {11, nil, "\\tmp\\omp/done1.jsonl"}),
+        tab(20, {2, KIND}, {21, nil, "/tmp/omp/cut1.jsonl"}),
+    }}}
+    local letting_go = 1
+    held["omp:done1"] = function()
+        if runs(11) then return true end
+        contents["omp:done1"] = "written on exit"
+        letting_go -= 1
+        return letting_go >= 0
+    end
+    for _, st in {ds, far} do
+        st.sel = "project:1:omp:done1"
+        st.heat.old = {}
+        st.preview = {seq = 0, title = "有摘要", agent = "omp", want = "omp:done1", data = {turns = {}}}
+    end
+    ds.picked = {["omp:done1"] = true}; far.expanded["subs:omp:done1"] = true
+    open_dialog("omp:done1")
+    check(button() == "delete-confirm/关闭并永久删除" and string.find(dtext(ds), "这个会话正在打开", 1, true) ~= nil, "an open chat can be deleted, and the dialog says its pane closes")
+    fire(ds, "confirm", "cancel")
+    check(#closed == 0 and #log == 0, "cancelling closes no pane")
+    ds.picked = {["omp:done1"] = true}
+    open_dialog("omp:done1")
+    fire(ds, "confirm", "delete-confirm")
+    check(table.concat(closed, " ") == "11" and #log == 0 and ds.busy == true, "the pane closes before anything is deleted")
+    check(wait_over() and #log == 1 and toasts[#toasts].text == "会话已永久删除", "once OMP lets go the chat goes, with what it wrote on the way out")
+    check(ds.confirm == nil and ds.busy == false, "and the dialog closes")
+    for name, st in {own = ds, other = far} do
+        check(not lists(st, "omp:done1"), name .. " sidebar no longer lists the chat")
+        check(st.sel ~= nil and st.rows[st.sel] ~= nil and st.rows[st.sel].ref.uid ~= "omp:done1", name .. " sidebar selects another row")
+        check(st.preview.want ~= "omp:done1", name .. " drawer leaves the chat")
+        check(st.heat.old == nil, name .. " activity figure counts again")
+        check(st.expanded["subs:omp:done1"] == nil and not st.picked["omp:done1"], name .. " sidebar keeps no mark of it")
+    end
+    check(table.concat(closed, " ") == "11 1" and #listing.sessions[1].tabs == 1, "the emptied tab closes, so Tern shows the next one")
+    flush(); held["omp:done1"] = nil; contents["omp:done1"] = nil
+
+    held["omp:cut1"] = function() return runs(21) end
+    open_dialog("omp:cut1"); fire(ds, "confirm", "delete-confirm")
+    check(#log == 1 and table.concat(closed, " ") == "21" and #listing.sessions[1].tabs == 1, "the last tab of a session stays, empty but for its sidebar")
+    flush(); held["omp:cut1"] = nil
+
+    -- A subagent opened on its own: its path names its parent's id, not its own.
+    listing.panes = {}
+    listing.sessions = {{tabs = {tab(30, {31, nil, "/tmp/omp/done1.jsonl"}), tab(40, {41, nil, "/tmp/omp/done1/Echo.jsonl"}), tab(50, {51, nil, "/tmp/omp/done10.jsonl"})}}}
+    sources["omp:plain1"] = "/tmp/omp/done1/Echo.jsonl"
+    held["omp:plain1"] = function() return runs(41) end
+    open_dialog("omp:plain1"); fire(ds, "confirm", "delete-confirm")
+    check(#log == 1 and table.concat(closed, " ") == "41", "deleting a subagent closes its own pane, not its parent's")
+    flush(); sources["omp:plain1"] = nil; held["omp:plain1"] = nil
+    table.insert(listing.sessions[1].tabs, tab(40, {41, nil, "/tmp/omp/done1/Echo.jsonl"}))
+    open_dialog("omp:done1"); fire(ds, "confirm", "delete-confirm")
+    table.sort(closed)
+    check(#log == 1 and table.concat(closed, " ") == "31 41", "deleting the parent closes both, and no pane of a similar name")
+    flush()
+
+    held["omp:done1"] = function() return true end
+    open_dialog("omp:done1")
+    check(button() == "archive-instead/改为归档" and string.find(dtext(ds), "没有找到运行它的 Tern 窗格", 1, true) ~= nil and #closed == 0, "a chat open outside Tern stays, and the dialog says why")
+    fire(ds, "confirm", "cancel")
+
+    listing.panes = {}
+    listing.sessions = {{tabs = {tab(60, {61, nil, "/tmp/omp/cut1.jsonl"}), tab(70, {71})}}}
+    held["omp:cut1"] = function() return runs(61) end
+    table.clear(closed)
+    pick("omp:done1", "omp:cut1", "omp:plain1")
+    check(ds.confirm.title == "永久删除 2 个会话？" and string.find(dtext(ds), "其中 1 个正在打开", 1, true) ~= nil and string.find(dtext(ds), "没有找到运行它的 Tern 窗格", 1, true) ~= nil, "several at once: open ones go too, unreachable ones are named")
+    close_fails = "拒绝访问"
+    fire(ds, "confirm", "delete-confirm")
+    check(#log == 1 and ds.confirm.title == "1 个会话没有删除" and string.find(dtext(ds), "无法关闭运行它的窗格：拒绝访问", 1, true) ~= nil, "a chat whose pane does not close is kept")
+    fire(ds, "confirm", "cancel"); flush(); close_fails = nil
+    held = {}; pane_list = {{pane = 1}}
     modules.cli.request = orig
 end
 

@@ -34,6 +34,19 @@ struct Plan {
     ids: Vec<String>,
     stamps: BTreeSet<PathBuf>,
 }
+/// The deletion waits only because the chat is open: once it is closed there, it can go on. `pane` is
+/// the Tern pane its process runs in; for OMP, Tern itself knows which pane writes which transcript.
+#[derive(Debug)]
+struct ChatOpen {
+    harness: &'static str,
+    pane: Option<String>,
+}
+impl std::fmt::Display for ChatOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "这个会话正在 {} 里运行，先关闭它再删除", self.harness)
+    }
+}
+impl std::error::Error for ChatOpen {}
 
 /// A read-only preflight, including exact owned paths/keys and source-dependent chat IDs.
 pub fn preview(db_path: &Path, home: &Path, uid: &str) -> Result<Value> {
@@ -44,9 +57,7 @@ pub fn preview(db_path: &Path, home: &Path, uid: &str) -> Result<Value> {
         let blocked = if matches!(plan.operation, Operation::Native(_)) {
             None
         } else {
-            require_closed(home, &chat, &plan)
-                .err()
-                .map(|e| format!("{e:#}"))
+            require_closed(home, &chat, &plan).err()
         };
         Ok((plan, version, blocked))
     });
@@ -60,11 +71,13 @@ pub fn preview(db_path: &Path, home: &Path, uid: &str) -> Result<Value> {
             v,
             b,
         ),
-        Err(e) => (vec![], vec![], chat.version.clone(), Some(format!("{e:#}"))),
+        Err(e) => (vec![], vec![], chat.version.clone(), Some(e)),
     };
+    let open = blocked.as_ref().and_then(|e| e.downcast_ref::<ChatOpen>());
     Ok(
         json!({"uid":chat.uid,"agent":chat.agent,"title":chat.title,"source":chat.source,"source_version":chat.version,
-        "version":version,"targets":targets,"dependent_ids":ids,"blocked_reason":blocked}),
+        "version":version,"targets":targets,"dependent_ids":ids,"open":open.is_some(),"pane":open.and_then(|o| o.pane.as_deref()),
+        "blocked_reason":blocked.as_ref().map(|e| format!("{e:#}"))}),
     )
 }
 
@@ -444,16 +457,15 @@ fn omp_released(home: &Path, ids: &[String]) -> Result<bool> {
     );
     let answer: Value = serde_json::from_slice(&output.stdout)
         .context("无法识别 OMP 返回的会话占用结果")?;
-    for (key, reason) in [
-        ("held", "这个会话正在 OMP 里运行，先关闭它再删除"),
-        ("unknown", "OMP 无法确认这个会话是否正在运行"),
-    ] {
-        let listed = answer
-            .get(key)
-            .and_then(Value::as_array)
-            .context("无法识别 OMP 返回的会话占用结果")?;
-        ensure!(listed.is_empty(), "{reason}");
+    let listed = |key: &str| {
+        let ids = answer.get(key).and_then(Value::as_array);
+        ids.map(|ids| !ids.is_empty())
+            .context("无法识别 OMP 返回的会话占用结果")
+    };
+    if listed("held")? {
+        return Err(ChatOpen { harness: "OMP", pane: None }.into());
     }
+    ensure!(!listed("unknown")?, "OMP 无法确认这个会话是否正在运行");
     Ok(true)
 }
 
@@ -469,6 +481,31 @@ fn claude_session(home: &Path, pid: u32, process_start: u64) -> Option<String> {
         return None;
     }
     record.get("sessionId")?.as_str().map(str::to_owned)
+}
+
+/// The Tern pane a process runs in. Whatever a pane starts inherits `TERN_PANE`, an editor with
+/// terminals of its own too, so only shells may stand between the process and Tern.
+#[cfg(windows)]
+fn tern_pane(system: &sysinfo::System, process: &sysinfo::Process) -> Option<String> {
+    let mut child = process;
+    for _ in 0..16 {
+        let parent = system.process(child.parent()?)?;
+        // Windows keeps the id of a parent that is gone; a younger process may have it by now.
+        if parent.start_time() > child.start_time() {
+            return None;
+        }
+        let name = parent.name().to_ascii_lowercase();
+        match Path::new(&name).file_stem()?.to_str()? {
+            "tern" => {
+                let mut env = process.environ().iter();
+                return env.find_map(|v| v.strip_prefix("TERN_PANE=").map(str::to_owned));
+            }
+            "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "zsh" | "fish" | "nu" | "node"
+            | "claude" => child = parent,
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg_attr(not(windows), allow(unused_variables))]
@@ -533,10 +570,10 @@ fn require_idle(home: &Path, agent: &str, ids: &[String]) -> Result<()> {
         #[cfg(windows)]
         if agent == "claude" {
             if let Some(open) = claude_session(home, pid.as_u32(), process.start_time()) {
-                ensure!(
-                    !ids.contains(&open),
-                    "这个会话正在 Claude Code 里运行，先关闭它再删除"
-                );
+                if ids.contains(&open) {
+                    let pane = tern_pane(&system, process);
+                    return Err(ChatOpen { harness: "Claude Code", pane }.into());
+                }
                 continue;
             }
         }

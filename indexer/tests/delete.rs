@@ -969,6 +969,7 @@ fn running_omp_only_protects_the_session_it_owns() {
         std::fs::write(&answer, owned).unwrap();
         let p = ask(&path);
         assert!(p["blocked_reason"].is_string(), "{owned}: {p}");
+        assert_eq!(p["open"], json!(owned.contains(r#""held":["target"]"#)), "{owned}: {p}");
         assert!(!call_on(&db, &home, &path, deletion(&p)).status.success(), "{owned}");
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
     }
@@ -1018,7 +1019,10 @@ fn running_claude_only_protects_the_session_it_has_open() {
     write(now - 86_400_000);
     assert!(blocked("claude:target"), "a record older than the process is another process's");
     write(now + 1000);
-    assert!(blocked("claude:neighbor"));
+    // Not in a Tern pane, whatever TERN_PANE it inherited: there is nothing to close for the user.
+    let open = preview(&db, &home, "claude:neighbor");
+    assert!(open["blocked_reason"].is_string(), "{open}");
+    assert_eq!((&open["open"], &open["pane"]), (&json!(true), &Value::Null));
     let p = preview(&db, &home, "claude:target");
     assert!(p["blocked_reason"].is_null(), "{p}");
     library(&db, &home, deletion(&p));

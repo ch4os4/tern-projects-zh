@@ -2340,21 +2340,147 @@ local function confirm_recycle(s: any, p: any)
 		conf.focus = 1
 	end)
 end
+-- Runs Tern's CLI, which reaches every pane of this Tern whichever tab or session shows it.
+function triage.tern(argv: {string}, done: (string?, string?) -> ())
+	local full = table.move(argv, 1, #argv, 2, {"tern"})
+	local ok, err = pcall((tern :: any).process.run, full, {timeout_ms = 5000}, function(result: any)
+		if result.status == 0 then done(result.stdout or "", nil) else done(nil, if (result.stderr or "") ~= "" then result.stderr else "tern " .. argv[1] .. " 失败") end
+	end)
+	if not ok then done(nil, tostring(err)) end
+end
+-- Read now, not from the polled `s.live`: that is seconds old and names no panes.
+function triage.inspect(done: (any?, string?) -> ())
+	triage.tern({"inspect", "--json"}, function(out, err)
+		local ok, listing = pcall(tern.json.decode, out or "")
+		if out and ok and type(listing) == "table" then done(listing, nil) else done(nil, err or "tern inspect 没有返回窗格列表") end
+	end)
+end
+-- The panes that run a chat this preview removes. OMP's transcript is matched whole: a subagent opened on
+-- its own writes inside its parent's folder, so its path names the parent's id and never its own.
+-- Codex and OpenCode only name the chat on their command line.
+function triage.chat_panes(p: any, listing: any): {string}
+	local id = string.match(p.uid or "", "^[^:]+:(.+)$") or ""
+	local source = string.match(p.source or "", "^omp:(.+)$") or ""
+	local folder = string.gsub(source, "%.jsonl$", "")
+	local out = {}
+	for _, pane in listing.panes or {} do
+		local runs = false
+		if p.agent == "omp" then
+			local file = pane.omp_session_file
+			runs = source ~= "" and type(file) == "string" and (path_key(file) == path_key(source) or path_at_or_under(file, folder))
+		elseif p.agent == "claude" then
+			runs = p.pane == tostring(pane.pane)
+		elseif id ~= "" and type(pane.exited) ~= "number" then
+			for _, arg in pane.args or {} do if string.find(tostring(arg), id, 1, true) then runs = true end end
+		end
+		if runs then table.insert(out, tostring(pane.pane)) end
+	end
+	return out
+end
+-- Counts each preview's panes. A chat open in one can still go; one open where no pane shows it cannot.
+function triage.find_open(previews: {[number]: any}, done: () -> ())
+	triage.inspect(function(listing, err)
+		if err then tern.log.warn("tern-projects-zh: cannot list panes: " .. err) end
+		for _, p in previews do
+			p.panes = if listing then #triage.chat_panes(p, listing) else 0
+			if p.open == true then
+				p.blocked_reason = if p.panes > 0 then nil else tostring(p.blocked_reason) .. "。没有找到运行它的 Tern 窗格：它可能由上级会话占用，或在 Tern 之外打开。"
+			end
+		end
+		done()
+	end)
+end
+-- Closes the chat's panes and answers the tabs they were in.
+function triage.close_panes(p: any, done: ({[number]: boolean}, string?) -> ())
+	triage.inspect(function(listing, err)
+		if not listing then done({}, err); return end
+		local tabs: {[number]: boolean}, panes = {}, triage.chat_panes(p, listing)
+		for _, session in listing.sessions or {} do
+			for _, tab in session.tabs or {} do
+				for _, block in tab.blocks or {} do if table.find(panes, tostring(block.id)) then tabs[tab.id] = true end end
+			end
+		end
+		local left, failed = #panes, nil
+		if left == 0 then done(tabs, nil); return end
+		for _, pane in panes do
+			triage.tern({"close", pane}, function(_, why)
+				failed = failed or why
+				left -= 1
+				if left == 0 then done(tabs, failed) end
+			end)
+		end
+	end)
+end
+-- A tab left with only its sidebar still stands for the deleted chat: close it, so Tern shows the next tab.
+-- A session's last tab stays, with the sidebar as its empty state. This panel's own tab goes last.
+function triage.leave_tabs(s: any, tabs: {[number]: boolean})
+	if next(tabs) == nil then return end
+	triage.inspect(function(listing, err)
+		if not listing then tern.log.warn("tern-projects-zh: cannot close the emptied tabs: " .. tostring(err)); return end
+		local own, others = {}, {}
+		for _, session in listing.sessions or {} do
+			local left = #(session.tabs or {})
+			for _, tab in session.tabs or {} do
+				local only, mine = #(tab.blocks or {}) > 0, false
+				for _, block in tab.blocks or {} do
+					if block.program ~= "tern-projects-zh.panel" then only = false end
+					if block.id == s.cx.pane then mine = true end
+				end
+				if tabs[tab.id] and only and left > 1 then
+					left -= 1
+					for _, block in tab.blocks do table.insert(if mine then own else others, tostring(block.id)) end
+				end
+			end
+		end
+		for _, pane in table.move(own, 1, #own, #others + 1, others) do
+			triage.tern({"close", pane}, function(_, why) if why then tern.log.warn("tern-projects-zh: cannot close an emptied tab: " .. why) end end)
+		end
+	end)
+end
+-- Every sidebar drops the deleted chats at once, with any answer it asked for earlier: the tab that comes
+-- into view next must not list or select them.
+function triage.forget(s: any, gone: {[string]: boolean})
+	if next(gone) == nil then return end
+	local function keep(list: any): {any}
+		local out = {}
+		for _, chat in list or {} do if not gone[chat.uid] then table.insert(out, chat) end end
+		return out
+	end
+	for other in panels do
+		if not live(other) then panels[other] = nil; continue end
+		for _, field in {"pinned", "recent", "marked", "snoozed", "results", "archived"} do other[field] = keep(other[field]) end
+		for _, p in other.projects do p.sessions = keep(p.sessions) end
+		other.heat = {} -- the activity figures counted them
+		for uid in gone do
+			other.expanded["subs:" .. uid] = nil
+			local id = string.match(uid, "^[^:]+:(.+)$") or uid
+			if type(other.pending_follow) == "string" and string.find(other.pending_follow, id, 1, true) then other.pending_follow = nil end
+		end
+		if other.mode == "projects" or other.mode == "search" then rebuild(other); follow_preview(other) end
+		if other ~= s then
+			if other.resting then other.gen += 1; other.refresh_due = true else reload(other) end
+			if not pcall(function() other.cx:render() end) then panels[other] = nil end
+		end
+	end
+end
 -- Other chats keep writing to what a deletion shares with them (folders, prompt history), and that
 -- voids a preview within seconds. So look again right before each delete, and go on only when it
--- removes exactly what was confirmed.
+-- removes exactly what was confirmed. A chat whose panes were just closed wrote until then, as the
+-- dialog said, and its harness needs a moment to let go of it.
 function triage.delete_one(seen: any, tries: number, done: (any?, string?) -> ())
+	local closed = (seen.panes or 0) > 0
+	local function again() tern.timer(400, function() triage.delete_one(seen, tries - 1, done) end) end
 	cli.request({op = "delete-preview", uid = seen.uid}, function(p, err)
 		if err or not p then done(nil, err or "没有收到检查结果"); return end
-		if type(p.blocked_reason) == "string" then done(nil, p.blocked_reason); return end
-		if p.source ~= seen.source or p.source_version ~= seen.source_version or table.concat(p.targets or {}, "\n") ~= table.concat(seen.targets or {}, "\n") then
+		if type(p.blocked_reason) == "string" then
+			if closed and tries > 1 then again() else done(nil, p.blocked_reason) end
+			return
+		end
+		if p.source ~= seen.source or not closed and (p.source_version ~= seen.source_version or table.concat(p.targets or {}, "\n") ~= table.concat(seen.targets or {}, "\n")) then
 			done(nil, "确认后会话内容有变化，已保留。"); return
 		end
 		cli.request({op = "delete", uid = p.uid, expected_source = p.source, expected_version = p.version}, function(data, failed)
-			if failed and tries > 1 and (string.find(failed, "obtain a fresh", 1, true) or string.find(failed, "index operation busy", 1, true)) then
-				tern.timer(400, function() triage.delete_one(seen, tries - 1, done) end)
-				return
-			end
+			if failed and tries > 1 and (string.find(failed, "obtain a fresh", 1, true) or string.find(failed, "index operation busy", 1, true)) then again(); return end
 			done(data, failed)
 		end)
 	end)
@@ -2372,7 +2498,7 @@ function triage.delete_confirmed(s: any, conf: any)
 	local previews = conf.previews or {}
 	if #previews == 0 or s.busy then return end
 	s.busy = true; conf.error = nil
-	local gone: {[string]: boolean}, kept: {string} = {}, {}
+	local gone: {[string]: boolean}, kept: {string}, emptied: {[number]: boolean} = {}, {}, {}
 	local reason = ""
 	local function finish()
 		s.busy = false; s.busy_label = nil; s.undo = nil
@@ -2397,7 +2523,10 @@ function triage.delete_confirmed(s: any, conf: any)
 			end
 			toast(s, "error", tostring(#kept) .. " 个会话没有删除", "已永久删除 " .. tostring(removed) .. " 个。")
 		end
+		triage.forget(s, gone)
 		reload(s)
+		-- The dialog that names the kept chats lives in this tab.
+		if #kept == 0 then triage.leave_tabs(s, emptied) end
 		s.cx:render()
 	end
 	local function step(i: number)
@@ -2406,15 +2535,21 @@ function triage.delete_confirmed(s: any, conf: any)
 		s.busy_label = if #previews == 1 then "正在删除…" else "正在删除 " .. tostring(i) .. "/" .. tostring(#previews) .. "…"
 		s.cx:render()
 		if gone[p.uid] then step(i + 1); return end
-		triage.delete_one(p, 5, function(data, err)
+		local function settle(data: any, err: string?, tabs: {[number]: boolean})
 			if not live(s) then return end
 			if err then
 				reason = fmt.error(err)
 				table.insert(kept, p.title .. "：" .. reason)
 			else
 				for _, uid in (data or {}).deleted_uids or {} do gone[uid] = true end
+				for tab in tabs do emptied[tab] = true end
 			end
 			step(i + 1)
+		end
+		if (p.panes or 0) == 0 then triage.delete_one(p, 5, function(data, err) settle(data, err, {}) end); return end
+		triage.close_panes(p, function(tabs, failed)
+			if failed then settle(nil, "无法关闭运行它的窗格：" .. failed, {}); return end
+			triage.delete_one(p, 20, function(data, err) settle(data, err, tabs) end)
 		end)
 	end
 	step(1)
@@ -2431,12 +2566,17 @@ function triage.confirm_deletes(s: any, chats: {any})
 	end
 	local function show()
 		-- A chat that goes with another selected one is not deleted twice.
-		local owned: {[string]: boolean}, previews, titles, deps = {}, {}, {}, 0
+		local owned: {[string]: boolean}, previews, titles, deps, open = {}, {}, {}, 0, 0
+		for i = 1, #chats do
+			local p = found[i]
+			if p and type(p.blocked_reason) == "string" then table.insert(kept, p.title .. "：" .. fmt.error(p.blocked_reason)); found[i] = nil end
+		end
 		for _, p in found do for _, id in p.dependent_ids or {} do owned[p.agent .. ":" .. id] = true end end
 		for i = 1, #chats do
 			local p = found[i]
 			if p and not owned[p.uid] then
 				table.insert(previews, p); table.insert(titles, p.title); deps += #(p.dependent_ids or {})
+				if p.panes > 0 then open += 1 end
 			end
 		end
 		local body: {any} = {}
@@ -2444,6 +2584,7 @@ function triage.confirm_deletes(s: any, chats: {any})
 			conf.title = "永久删除 " .. tostring(#previews) .. " 个会话？"
 			table.insert(body, c.note("这会删除它们的原始记录，无法撤销。只想隐藏它们时，改用归档。"))
 			if deps > 0 then table.insert(body, c.note("还会删除 " .. tostring(deps) .. " 个子代理或派生会话。", "warning")) end
+			if open > 0 then table.insert(body, c.note("其中 " .. tostring(open) .. " 个正在打开。会先关闭它们的窗格，进行中的工作会中断，关闭前写入的内容也一起删除。", "warning")) end
 			table.insert(body, c.label("将删除", tostring(#previews)))
 			table.insert(body, triage.lines(titles))
 		else
@@ -2468,9 +2609,15 @@ function triage.confirm_deletes(s: any, chats: {any})
 			if not live(s) or s.confirm ~= conf then return end
 			checked += 1
 			local title = chat.title or chat.uid
-			local why = if not p then err or "没有收到检查结果" elseif type(p.blocked_reason) == "string" then p.blocked_reason else nil
+			local why = if not p then err or "没有收到检查结果" elseif type(p.blocked_reason) == "string" and p.open ~= true then p.blocked_reason else nil
 			if why then table.insert(kept, title .. "：" .. fmt.error(why)) else p.title = title; found[i] = p end
-			if checked == #chats then show() else progress(); ask() end
+			if checked == #chats then
+				triage.find_open(found, function()
+					if not live(s) or s.confirm ~= conf then return end
+					show()
+					s.cx:render()
+				end)
+			else progress(); ask() end
 			s.cx:render()
 		end)
 	end
@@ -2491,8 +2638,8 @@ local function confirm_delete(s: any, chat: any)
 	s.confirm = {kind = "delete", title = "永久删除该会话？", body = {header(), ui.el("div", {class = "tp-loading"}, {ui.node("spinner", {style = "ring"}), ui.el("span", {text = "正在检查将删除的内容…"})})},
 		buttons = {{id = "cancel", label = "取消"}, {id = "delete-confirm", label = "永久删除", variant = "danger", disabled = true}}, focus = 1}
 	local conf = s.confirm
-	request(s, {op = "delete-preview", uid = chat.uid}, function(data)
-		if s.confirm ~= conf then return end
+	local function show(data: any)
+		if not live(s) or s.confirm ~= conf then return end
 		data.title = chat.title or chat.uid
 		local body: {any} = {header()}
 		local blocked = type(data.blocked_reason) == "string"
@@ -2501,6 +2648,8 @@ local function confirm_delete(s: any, chat: any)
 		else
 			conf.previews = {data}
 			table.insert(body, c.note("这会从 " .. fmt.agent_label(data.agent or chat.agent) .. " 删除原始会话，无法撤销。只想隐藏它时，改用归档。"))
+			local open = data.panes or 0
+			if open > 0 then table.insert(body, c.note("这个会话正在打开。会先关闭它所在的" .. (if open > 1 then " " .. tostring(open) .. " 个" else "") .. "窗格，进行中的工作会中断，关闭前写入的内容也一起删除。", "warning")) end
 			local deps = #(data.dependent_ids or {})
 			local relation = if chat.agent == "omp" or chat.agent == "claude" then "子代理会话" elseif chat.agent == "opencode" then "派生会话" else "相关会话"
 			if deps > 0 then table.insert(body, c.note("还会删除 " .. tostring(deps) .. " 个" .. relation .. "。", "warning")) end
@@ -2518,9 +2667,13 @@ local function confirm_delete(s: any, chat: any)
 		conf.body = body
 		conf.buttons = if blocked
 			then {{id = "cancel", label = "取消"}, {id = "archive-instead", label = "改为归档", variant = "primary", disabled = chat.archived}}
-			else {{id = "cancel", label = "取消"}, {id = "delete-confirm", label = "永久删除", variant = "danger"}}
+			else {{id = "cancel", label = "取消"}, {id = "delete-confirm", label = if (data.panes or 0) > 0 then "关闭并永久删除" else "永久删除", variant = "danger"}}
 		conf.focus = 1
 		conf.chat = chat
+		s.cx:render()
+	end
+	request(s, {op = "delete-preview", uid = chat.uid}, function(data)
+		if s.confirm == conf then triage.find_open({data}, function() show(data) end) end
 	end, "delete-preview", function(err)
 		if s.confirm ~= conf then return end
 		conf.body = {header(), c.banner("preview-error", "error", "warn", fmt.error(err))}
