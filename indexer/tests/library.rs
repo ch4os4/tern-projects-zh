@@ -1332,6 +1332,37 @@ fn one_hidden_folder_can_return() {
     assert_eq!(res, json!({"hidden":1}));
 }
 
+#[test]
+fn a_saved_folder_marks_its_group_until_a_chat_leaves_every_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let saved = home.join("work").join("saved");
+    let inside = home.join("work").join("inside");
+    std::fs::create_dir_all(&saved).unwrap();
+    std::fs::create_dir_all(&inside).unwrap();
+    seed(&home, "a", &saved, 100);
+    seed(&home, "b", &saved, 200);
+    seed(&home, "c", &inside, 300);
+    run(&db, &home, &["index"]);
+    let curated = |name: &str| {
+        let disc = library(&db, &home, json!({"op":"snapshot","view":"discovered","per":1,"recent":0}));
+        let group = disc["projects"].as_array().unwrap().iter().find(|g| g["root"].as_str().unwrap().ends_with(name)).unwrap().clone();
+        group["curated"].as_bool().unwrap()
+    };
+    assert!(!curated("saved"));
+    create(&db, &home, "Saved", json!([saved.to_string_lossy()]));
+    assert!(curated("saved"));
+
+    let other = create(&db, &home, "Work", json!([home.join("work").to_string_lossy()]));
+    assert!(!curated("inside"), "a parent folder's project does not replace the subfolder's group");
+
+    library(&db, &home, json!({"op":"chat-update","uid":"omp:a","assignment":{"mode":"project","project_id":other}}));
+    assert!(curated("saved"), "a chat moved to another project is still listed there");
+    library(&db, &home, json!({"op":"chat-update","uid":"omp:a","assignment":{"mode":"none"}}));
+    assert!(!curated("saved"), "a chat outside every project keeps its group");
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")

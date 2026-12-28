@@ -879,7 +879,9 @@ reload = function(s: any)
 			-- Folders gone from disk are not workspaces to open; their chats stay in Recent and search.
 			local missing = {}
 			for _, d in (packed.dirs or {}).projects or {} do
-				if d.missing then table.insert(missing, d) else d._kind = "dir"; table.insert(groups, d) end
+				if d.missing then table.insert(missing, d)
+				-- A folder saved as a project already has its row above.
+				elseif not d.curated then d._kind = "dir"; table.insert(groups, d) end
 			end
 			for i, p in groups do p._at = i end
 			accept({projects = arrange(s, groups, base.settings or {}), pinned = base.pinned, recent = base.recent, marked = base.marked, snoozed = base.snoozed, settings = base.settings, ignored_sources = base.ignored_sources, hidden = (packed.dirs or {}).hidden or 0, missing = missing}, packed.err)

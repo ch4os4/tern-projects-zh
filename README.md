@@ -295,7 +295,6 @@ Windows 上的数据目录是 `%LOCALAPPDATA%\Tern\plugin-data\tern-projects-zh`
 **已确认，还没有修复：**
 
 - Cursor 的恢复命令只适用于 macOS。插件也不读取 Windows 上的 Cursor 历史。
-- 保存为项目的目录会列两次：一次是项目，一次是自动分组。可以把后者从列表隐藏。
 
 **还没有实际测试：**
 

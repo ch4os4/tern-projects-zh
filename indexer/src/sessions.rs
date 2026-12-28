@@ -418,6 +418,8 @@ fn projection(
 		let mut group_sessions: Vec<Vec<&SessionJson>> = Vec::new();
 		let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 		let hidden = lib.hidden_roots()?;
+		let curated_projects = lib.projects()?;
+		let mut membership = lib.membership()?;
 		let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
 		for s in &sessions {
 			let root = text::index_path(&s.project_root);
@@ -458,6 +460,13 @@ fn projection(
 			groups[i]["count"] = json!(root_count);
 			groups[i]["omp_count"] = json!(omp_count);
 			groups[i]["usage"] = usage;
+			// The panel leaves out a saved folder's group only when project cards already hold all its chats.
+			let curated = membership.has_folder(groups[i]["root"].as_str().unwrap_or_default())
+				&& chats.iter().all(|s| curated_projects.iter().any(|p| {
+					let assigned = s.assignment.project_id.as_deref().and_then(|id| id.parse().ok());
+					membership.matches(&p.id, &s.uid, &s.cwd, &s.assignment.mode, assigned)
+				}));
+			groups[i]["curated"] = json!(curated);
 			groups[i]["sessions"] = serde_json::to_value(page_sessions)?;
 		}
 		hidden_groups = skipped.len();

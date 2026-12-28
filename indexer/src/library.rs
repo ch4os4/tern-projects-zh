@@ -1218,6 +1218,11 @@ impl Membership {
             retained: HashMap::new(),
         }
     }
+    /// Whether some project lists `root` itself, not only a parent, as a source folder.
+    pub fn has_folder(&self, root: &str) -> bool {
+        let root = normalized(root);
+        self.folders.values().flatten().any(|folder| *folder == root)
+    }
     pub fn matches(
         &mut self,
         project_id: &str,

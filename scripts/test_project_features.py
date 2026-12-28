@@ -706,6 +706,7 @@ table.remove(projects)
 discovered_hidden = 1
 discovered = {
     {root = "/tmp/alive", label = "alive", missing = false, count = 1, omp_count = 1, updated_ms = 50, sessions = {}},
+    {root = "/tmp/proj", label = "proj", missing = false, curated = true, count = 1, omp_count = 1, updated_ms = 45, sessions = {}},
     {root = "/tmp/gone", label = "gone", missing = true, count = 5, omp_count = 2, updated_ms = 40, sessions = {}},
     {root = "/tmp/other-gone", label = "other-gone", missing = true, count = 2, omp_count = 0, updated_ms = 30, sessions = {}},
 }
@@ -714,6 +715,7 @@ table.clear(requests); table.clear(pending); table.clear(index_runs); table.clea
 local rs = panel.init(cx, {"projects", "/tmp/proj"}, nil)
 flush()
 check(item(rs, "discovered:/tmp/alive") ~= nil, "a discovered folder still on disk stays in the project list")
+check(item(rs, "discovered:/tmp/proj") == nil, "a folder saved as a project is not listed a second time")
 check(item(rs, "discovered:/tmp/gone") == nil and item(rs, "discovered:/tmp/other-gone") == nil, "missing groups stay out of the project list")
 check(#(rs.missing or {}) == 2 and rs.missing[1].root == "/tmp/gone", "the panel keeps the missing groups it received")
 check(rs.hidden_total == 1, "only folders hidden by hand count toward hidden_total")
