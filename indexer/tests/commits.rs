@@ -248,6 +248,32 @@ fn a_plan_reads_only_and_becomes_exactly_its_commits() {
 }
 
 #[test]
+fn deleted_and_lock_files_are_sent_by_name_only() {
+    let f = Fixture::new();
+    f.write("old.py", "deleted_text = 1\n");
+    f.write("package-lock.json", "{}\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "chore: 准备"]);
+    std::fs::remove_file(f.repo.join("old.py")).unwrap();
+    f.write("package-lock.json", "{\"tracked_lock\": 1}\n");
+    f.write("Cargo.lock", "new_lock = 1\n");
+    f.write("src/lock.py", "source_text = 1\n");
+    f.answer(r#"{"commits":[{"subject":"chore: 全部","files":["old.py","package-lock.json","Cargo.lock","src/lock.py"]}]}"#);
+    for staged in [false, true] {
+        if staged {
+            f.git(&["add", "-A"]);
+        }
+        let plan = f.plan();
+        let (_, prompt) = f.asked().unwrap();
+        let sent = |texts: &[&'static str]| texts.iter().copied().filter(|text| prompt.contains(text)).collect::<Vec<_>>();
+        assert_eq!(sent(&["deleted_text", "tracked_lock", "new_lock", "source_text"]), ["source_text"], "staged: {staged}");
+        let names = ["D old.py", "M package-lock.json", "A Cargo.lock", "A src/lock.py"];
+        assert_eq!(sent(&names), names, "staged: {staged}");
+        assert_eq!(plan["commits"][0]["files"].as_array().unwrap().len(), 4, "all of them are still committed: {plan}");
+    }
+}
+
+#[test]
 fn a_plan_is_void_once_the_files_or_the_branch_move() {
     let f = Fixture::new();
     f.write("a.txt", "changed\n");

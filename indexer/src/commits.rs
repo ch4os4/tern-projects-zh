@@ -268,12 +268,14 @@ fn read(root: &str) -> Result<Tree> {
 }
 
 /// The rules, then the repository's facts: branch, recent titles, files and as much diff as fits.
+/// Deleted files and lock files go by name only: their text is long, and the name says enough.
 fn prompt(tree: &Tree, open: &[(char, &str)]) -> Result<String> {
     let mut args = vec![
         "diff",
         "--no-ext-diff",
         "--no-color",
         "--no-renames",
+        "--irreversible-delete",
         "--submodule=short",
         "--ignore-submodules=dirty",
     ];
@@ -298,6 +300,7 @@ fn prompt(tree: &Tree, open: &[(char, &str)]) -> Result<String> {
     let bodies: Vec<String> = open
         .iter()
         .map(|(_, path)| match sections.get(path) {
+            _ if lock_file(path) => "（依赖锁文件，内容省略）".to_owned(),
             Some(section) => (*section).to_owned(),
             None => new_file(&tree.root.join(path)),
         })
@@ -378,6 +381,12 @@ fn secret(path: &str) -> bool {
                     .contains(&name.as_str())
         }
     }
+}
+
+/// Dependency lock files, which tools generate from a manifest.
+fn lock_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".lock") || ["package-lock.json", "pnpm-lock.yaml", "go.sum", "gradle.lockfile"].contains(&name)
 }
 
 /// One request to OMP's commit role, without a saved session, tools, extensions, skills, rules or context
