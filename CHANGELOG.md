@@ -21,6 +21,7 @@ All notable changes to `tern-projects` will be documented in this file.
 - **OMP subagent transcripts**: task-tool subagents write their transcripts one level deeper, inside the spawning session's companion folder (`<session-stem>/<Agent>.jsonl`), where the depth-2 scan never reached them — invisible in search and preview while their files kept growing on disk. The indexer now walks that level, reads the `parentSession` record for attribution (schema v4 adds the `parent` column and migrates existing databases), titles the row after its spawn prompt — the only text that ever says what the agent was asked to do — and pins each transcript directly beneath its spawning chat in project cards with a tree connector (├─ / └─), newest first. Recents keeps listing conversations only, so a busy parent no longer floods the list with one row per subagent; deletion accepts the nested depth and the existing dependent-inventory still covers the companion folder.
 
 ### Added
+- **自动结束空闲会话**: 「设置 → 会话 → 结束空闲会话」可以选 30 分钟到 24 小时，默认关。OMP 会话空闲超过这个时间就结束，空出来的标签页也会关闭；对话记录保留，在侧栏点会话可以恢复。正在显示、工作中、等待输入、未读、有后台任务或子代理、有未发送文字的会话不会结束。如果开启后马上有会话要结束，会先列出来让你确认。
 - **Windows 用资源管理器选择项目目录**: 点「新建项目」会直接弹出资源管理器的目录选择窗口，从当前标签页的目录开始；表单里的「添加目录…」也用这个窗口。窗口打不开时改用面板内的目录浏览器。
 - **「工作中」读数和列表**: 顶部读数由「运行中」改为「工作中」，只统计正在干活的 agent。数字大于 0 时点击它，或从「面板选项…」里选「显示工作中的会话」，就能在「需要你」下面展开这些会话；不在面板已载入会话里的工作中的 agent 会单独列出数量。
 - **失败标记**: 一轮出错的会话在还没看过时显示「失败」，收起的项目行也会优先提示「失败」。打开会话、聚焦它的窗格或等 agent 重新工作后，标记消失。

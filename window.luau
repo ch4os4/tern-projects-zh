@@ -486,6 +486,123 @@ local function live_pane_for(id: string): number?
 	return nil
 end
 
+-- Ending idle chats. Tern hibernates idle panes on macOS and Linux only, so on Windows every chat
+-- left open keeps its processes. With a threshold set in Settings, an OMP chat idle that long is
+-- closed: its transcript stays, and its row in the sidebar resumes it.
+local IDLE_KEY = "tpzh-idle-minutes" -- tern.kv, written by the panel; absent ends nothing
+local IDLE_SWEEP_SECONDS = 60
+local idle_swept = 0
+
+-- Whether ending a chat would lose something its dock shows. OMP reports `idle` as soon as its own
+-- turn ends, even while a background job or a subagent it started still runs.
+local function dock_holds(node: any): boolean
+	local p = node.p or {}
+	if node.more ~= nil -- cut short, so it cannot tell
+		or p.role == "omp.hud.job"
+		or (p.role == "omp.tray.card" and (p.status == "running" or p.status == "queued"))
+		or p.role == "omp.composer.focus" -- a subagent's chat is in view, which hides the job rows
+		or (p.role == "omp.composer.chips" and p.hidden ~= true) -- attachments not sent yet
+		or (node.k == "editor" and type(p.text) == "string" and p.text ~= "") -- a draft not sent yet
+	then
+		return true
+	end
+	for _, child in node.c or {} do
+		if dock_holds(child) then return true end
+	end
+	return false
+end
+
+-- The OMP chats without output for `minutes` that can end without losing anything. A chat whose
+-- dock cannot be read stays.
+local function idle_chats(cx: WindowCx, minutes: number): { { pane: number, title: string } }
+	local quiet: { [number]: string } = {}
+	for _, p in (last_listing.panes or {}) :: { any } do
+		if type(p.omp_session_file) == "string" and type(p.quiet_ms) == "number" and p.quiet_ms >= minutes * 60000 and p.keep_awake ~= true then
+			-- A chat nobody has named is just "omp": its folder tells it apart.
+			local title = if type(p.title) == "string" then p.title else ""
+			quiet[p.pane] = if title == "" or title == "omp" then "omp · " .. fmt.basename(p.cwd or "") else title
+		end
+	end
+	local kept: { [number]: boolean } = {} -- tabs on screen, and those of a locked session
+	for _, s in (last_listing.sessions or {}) :: { any } do
+		for _, t in (s.tabs or {}) :: { any } do
+			if t.shown == true then kept[t.id] = true end
+		end
+	end
+	local focused = find_pane(cx, cx.session:focused())
+	if focused ~= nil and focused.tab ~= nil then kept[focused.tab] = true end
+	for _, s in cx.session:sessions() do
+		if s.locked then
+			for _, tab in s.tabs do kept[tab] = true end
+		end
+	end
+	local out = {}
+	for _, a in cx.agents:list() :: { any } do
+		local title = quiet[a.pane]
+		-- Without a command of its own, OMP was typed into the user's shell, which would close with it.
+		if title ~= nil and a.state == "idle" and type(a.command) == "string" and unread[a.pane] == nil then
+			local tab = cx.session:tab_of(a.pane)
+			if tab ~= nil and not kept[tab] then
+				-- A tree read from one node carries that node as `main`.
+				local ok, tree = pcall(function() return cx.session:surface(a.pane, { root = "dock" }) end)
+				local dock = if ok and type(tree) == "table" then tree.main else nil
+				if dock ~= nil and dock.id == "dock" and not dock_holds(dock) then
+					table.insert(out, { pane = a.pane, title = title })
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Once a minute, on a fresh listing, end the chats idle past the threshold.
+local function sweep_idle(cx: WindowCx)
+	local now = os.time()
+	if now - idle_swept < IDLE_SWEEP_SECONDS then return end
+	idle_swept = now
+	local minutes = tern.kv.get(IDLE_KEY)
+	if type(minutes) ~= "number" or minutes <= 0 then return end
+	local chats = idle_chats(cx, minutes)
+	if #chats == 0 then return end
+	local panes, sessions = cx.session:panes(), cx.session:sessions()
+	local ended: { [number]: boolean } = {}
+	local titles: { string } = {}
+	for _, chat in chats do
+		local ok, err = pcall(function() cx.agents:stop(chat.pane) end)
+		if ok then
+			ended[chat.pane] = true
+			table.insert(titles, chat.title)
+		else
+			tern.log.warn("tern-projects-zh: cannot end idle chat in pane " .. tostring(chat.pane) .. ": " .. tostring(err))
+		end
+	end
+	if #titles == 0 then return end
+	-- A tab left with only its sidebar goes too; a session keeps its last tab, as after a deletion.
+	for _, s in sessions do
+		local left = #s.tabs
+		for _, tab in s.tabs do
+			local hit, only, sidebars = false, true, {}
+			for _, p in panes do
+				if p.tab == tab then
+					if ended[p.pane] then hit = true
+					elseif p.block == KIND then table.insert(sidebars, p.pane)
+					else only = false end
+				end
+			end
+			if hit and only and left > 1 then
+				left -= 1
+				for _, pane in sidebars do
+					ours[pane] = nil
+					pcall(function() cx.layout:close(pane) end)
+				end
+			end
+		end
+	end
+	local names = table.concat(titles, "、", 1, math.min(3, #titles)) .. (if #titles > 3 then " 等" else "")
+	tern.log.info("tern-projects-zh: ended " .. tostring(#titles) .. " chats idle for " .. tostring(minutes) .. " min: " .. table.concat(titles, ", "))
+	cx:toast("info", "已结束 " .. tostring(#titles) .. " 个空闲会话", names .. "。在侧栏点会话可以恢复。")
+end
+
 local function poll_live()
 	local ok, err = pcall(tern.process.run, { "tern", "inspect", "--json" }, { timeout_ms = 5000 }, function(result: any, cx: any)
 		local pok, perr = pcall(function()
@@ -496,6 +613,8 @@ local function poll_live()
 		end)
 		if pok then
 			live_failures = 0
+			local sok, serr = pcall(sweep_idle, cx)
+			if not sok then tern.log.warn("tern-projects-zh: idle chats: " .. tostring(serr)) end
 		else
 			live_failures += 1
 			tern.log.warn("tern-projects-zh: live chats (" .. tostring(live_failures) .. "/" .. tostring(LIVE_MAX_FAILURES) .. "): " .. tostring(perr))
@@ -590,7 +709,7 @@ tern.command({
 tern.route.link(function(link: any, cx: WindowCx)
 	local route, q = string.match(link.url, "^tern%-projects%-zh://([a-z]+)%?(.*)$")
 	if route ~= "resume" and route ~= "launch" and route ~= "shortcuts" and route ~= "keyboard" and route ~= "keyconfig"
-		and route ~= "prompt" and route ~= "ask" and route ~= "interrupt" and route ~= "seen" then return nil end
+		and route ~= "prompt" and route ~= "ask" and route ~= "interrupt" and route ~= "seen" and route ~= "idle" then return nil end
 	if link.pane == nil then return { handled = true } end
 	local origin = find_pane(cx, link.pane)
 	if route == "shortcuts" or route == "keyboard" or route == "keyconfig" then
@@ -607,8 +726,22 @@ tern.route.link(function(link: any, cx: WindowCx)
 		end
 		return { handled = true }
 	end
-	if route == "prompt" or route == "ask" or route == "interrupt" or route == "seen" then
+	if route == "prompt" or route == "ask" or route == "interrupt" or route == "seen" or route == "idle" then
 		if origin == nil or origin.block ~= KIND or origin.exited ~= nil or cx.session:focused() ~= link.pane then
+			return { handled = true }
+		end
+		-- Which chats a threshold would end right now, for the panel to confirm before it saves one.
+		if route == "idle" then
+			local minutes = tonumber(string.match(q, "^minutes=(%d+)$"))
+			if minutes == nil then return { handled = true } end
+			local answer: any = { minutes = minutes }
+			if last_listing == nil or live_failures >= LIVE_MAX_FAILURES then
+				answer.error = "读不到正在运行的会话。重新加载插件后再试。"
+			else
+				answer.titles = {}
+				for _, chat in idle_chats(cx, minutes) do table.insert(answer.titles, chat.title) end
+			end
+			cx.session:event(link.pane, { ev = "action", id = "main", act = "idle-preview", value = tern.json.encode(answer) })
 			return { handled = true }
 		end
 		if route == "seen" then

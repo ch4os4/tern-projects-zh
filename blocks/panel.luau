@@ -1620,6 +1620,56 @@ function triage.snooze_picker(s: any, chats: {any})
 	open_picker(s, {kind = "snooze", title = "稍后提醒", subtitle = if #chats == 1 then (chats[1].title or chats[1].uid) else tostring(#chats) .. " 个会话", icon = "clock", noun = "时间", state = "ready", items = items, data = {uids = uids, bulk = #chats > 1, undo = undo_mode},
 		actions = {{id = "close", label = "取消", keys = {"esc"}}, {id = "choose", label = "提醒", keys = {"enter"}, primary = true}}})
 end
+-- Ending idle chats: the window half ends them (`sweep_idle` in window.luau); the panel owns the
+-- threshold in tern.kv, in minutes, with no key while it is off.
+function triage.idle_minutes(): number
+	local ok, minutes = pcall(tern.kv.get, "tpzh-idle-minutes")
+	return if ok and type(minutes) == "number" then minutes else 0
+end
+function triage.idle_label(minutes: number): string
+	return if minutes == 0 then "关" elseif minutes < 60 then tostring(minutes) .. " 分钟" else tostring(minutes // 60) .. " 小时"
+end
+function triage.idle_picker(s: any)
+	local items = {}
+	for _, minutes in {0, 30, 60, 120, 240, 480, 1440} do
+		table.insert(items, {id = tostring(minutes), label = triage.idle_label(minutes), data = {minutes = minutes}})
+	end
+	local current = tostring(triage.idle_minutes())
+	open_picker(s, {kind = "idle", title = "结束空闲会话", subtitle = "OMP 会话空闲多久后结束", icon = "clock", noun = "时间", state = "ready", items = items, selected = current, current = {current},
+		actions = {{id = "close", label = "取消", keys = {"esc"}}, {id = "choose", label = "确定", keys = {"enter"}, primary = true}}})
+end
+function triage.save_idle(s: any, minutes: number)
+	local ok, err = pcall(tern.kv.set, "tpzh-idle-minutes", if minutes > 0 then minutes else nil)
+	if not ok then toast(s, "error", "无法保存设置", tostring(err)); return end
+	toast(s, "success", if minutes > 0 then "空闲超过 " .. triage.idle_label(minutes) .. "的会话会自动结束" else "不再自动结束空闲会话")
+end
+-- A threshold can end chats at once, so the window first says which (`idle-preview`).
+function triage.ask_idle(s: any, minutes: number)
+	if minutes == triage.idle_minutes() then return end
+	if minutes == 0 then triage.save_idle(s, 0); return end
+	s.idle_ask = minutes
+	s.cx:open("tern-projects-zh://idle?minutes=" .. tostring(minutes))
+	tern.timer(3000, function()
+		if s.idle_ask ~= minutes or not live(s) then return end
+		s.idle_ask = nil
+		toast(s, "error", "设置没有保存", "Tern 窗口没有回应，请在侧栏里重试。")
+	end)
+end
+function triage.idle_answer(s: any, data: any)
+	local minutes = s.idle_ask
+	if minutes == nil or data.minutes ~= minutes then return end
+	s.idle_ask = nil
+	if type(data.error) == "string" then toast(s, "error", "设置没有保存", data.error); return end
+	local titles = data.titles or {}
+	if #titles == 0 then triage.save_idle(s, minutes); return end
+	cancel_flow(s)
+	s.confirm = {kind = "idle", title = "结束空闲会话？", body = {
+		c.note("OMP 会话空闲超过 " .. triage.idle_label(minutes) .. "会自动结束。对话记录保留，在侧栏点会话可以恢复。"),
+		c.note("开启后一分钟内会结束这 " .. tostring(#titles) .. " 个会话："),
+		triage.lines(titles),
+		c.note("正在显示、工作中、等待输入、未读、有后台任务或有未发送文字的会话不会结束。", "muted"),
+	}, buttons = {{id = "cancel", label = "取消"}, {id = "idle-confirm", label = "开启", variant = "primary"}}, focus = 1, data = {minutes = minutes}}
+end
 local function filter_picker(s: any)
 	local prefix = {{id = "all", label = "全部项目", detail = "不按项目筛选", icon = "layers"}}
 	local current = s.project_id or "all"
@@ -2624,7 +2674,7 @@ end
 
 -- Actions ------------------------------------------------------------------------------------
 
-local SETTINGS = {"default", "sort", "icons", "ascii", "archived", "hidden", "missing", "ignored", "refresh", "prs", "shortcut-projects", "shortcut-search", "shortcut-settings", "shortcut-recent", "keyboard", "keyconfig"}
+local SETTINGS = {"default", "sort", "icons", "ascii", "idle", "archived", "hidden", "missing", "ignored", "refresh", "prs", "shortcut-projects", "shortcut-search", "shortcut-settings", "shortcut-recent", "keyboard", "keyconfig"}
 local function hide_busy(s: any)
 	cancel_flow(s)
 	s.editor = nil; s.archived_picker = nil
@@ -2693,6 +2743,11 @@ local function picker_action(s: any, act: string?)
 					toast(s, "success", text)
 				end
 			end)
+		end
+	elseif p.kind == "idle" then
+		if act == "choose" and it then
+			cancel_flow(s)
+			triage.ask_idle(s, it.data.minutes)
 		end
 	elseif p.kind == "relink" then
 		if act == "choose" and it and not it.disabled and p.state == "ready" then
@@ -2776,6 +2831,9 @@ local function confirm_action(s: any, id: string)
 			if s.confirm == conf then s.confirm = nil end
 			toast(s, "success", "已忽略该目录", "可以在 设置 → 忽略的源目录 中撤销。")
 		end) end
+	elseif id == "idle-confirm" then
+		cancel_flow(s)
+		triage.save_idle(s, conf.data.minutes)
 	elseif id == "delete-confirm" then
 		triage.delete_confirmed(s, conf)
 	elseif id == "relink-confirm" then
@@ -2980,6 +3038,7 @@ action = function(s: any, act: string, value: string?)
 	elseif act == "actions" then open_menu(s, if value then fmt.unpct(value) else nil)
 	elseif act == "new-chat" or act == "new-chat-with…" then new_chat(s, if value then fmt.unpct(value) else nil, act == "new-chat-with…")
 	elseif act == "default-picker" then s.settings_focus = "default"; harness_picker(s, "default")
+	elseif act == "idle-picker" then s.settings_focus = "idle"; triage.idle_picker(s)
 	elseif act == "icon-style" then
 		s.settings_focus = "icons"
 		local style = value or (if s.settings.icon_style == "monochrome" then "color" else "monochrome")
@@ -3074,6 +3133,7 @@ local function settings_key(s: any, k: Key): boolean
 	if f == "sort" and (name == "left" or name == "right") then action(s, "project-sort", if name == "left" then "updated" else "created"); return true end
 	if (name == "enter" or name == "space") and f then
 		if f == "default" then action(s, "default-picker", nil)
+		elseif f == "idle" then action(s, "idle-picker", nil)
 		elseif f == "icons" then action(s, "icon-style", nil)
 		elseif f == "ascii" then action(s, "ascii-anim", nil)
 		elseif f == "archived" then action(s, "archived", nil)
@@ -3490,6 +3550,8 @@ local function settings_view(s: any): any
 		}),
 		ui.el("div", {class = "tp-sec-t", text = "会话"}),
 		ui.el("div", {class = "tp-card"}, {
+			setting_row("idle", f == "idle", "结束空闲会话", "OMP 会话空闲太久就结束，记录保留。",
+				c.button(triage.idle_label(triage.idle_minutes()), "idle-picker", {size = "sm", trailing = "chev", focused = f == "idle"})),
 			setting_row("archived", f == "archived", "已归档会话", if archived and archived > 0 then fmt.plural(archived, "chat") .. " 已从列表与搜索中隐藏。" else "已归档会话不出现在列表和搜索里。",
 				c.button("查看", "archived", {size = "sm", focused = f == "archived"})),
 			setting_row("hidden", f == "hidden", "未显示的目录", if (s.hidden_total or 0) > 0 then tostring(s.hidden_total) .. " 个目录已手动隐藏。" else "右键目录可将它从项目列表隐藏。",
@@ -4074,6 +4136,11 @@ local panel: BlockDef<any> = {
 		end
 		if name == "action" and ev.act == "follow-cwd" then
 			if follow_cwd(s, ev.value) then s.want_repo = true; select_repo(s); cx:render() end
+			return
+		end
+		if name == "action" and ev.act == "idle-preview" then
+			local ok, data = pcall(tern.json.decode, ev.value or "")
+			if ok and type(data) == "table" then triage.idle_answer(s, data); cx:render() end
 			return
 		end
 		if name == "action" and ev.act == "prompt-answer" then

@@ -50,8 +50,12 @@ tern = {
     route = {link = function(fn) table.insert(link_handlers, fn) end},
     kv = {get = function(k) return kv[k] end, set = function(k, v) kv[k] = v end},
     json = {encode = function(v) local s = encode(v); decoded[s] = v; return s end, decode = function(v) return v end},
-    log = {warn = function(msg) table.insert(warnings, msg) end},
+    log = {warn = function(msg) table.insert(warnings, msg) end, info = function() end},
 }
+-- The idle sweep runs once a minute; `skew` moves the clock instead of waiting.
+local skew = 0
+local real_os = os
+local os = setmetatable({time = function(t) return if t then real_os.time(t) else real_os.time() + skew end}, {__index = real_os})
 local function fire(name, ev, cx) for _, fn in hooks[name] or {} do fn(ev, cx) end end
 local panes = {
     {pane = 100, block = KIND, tab = 1},
@@ -460,6 +464,106 @@ local sc = take("shortcut-state")[100]
 local found_recent = false
 for _, chord in sc.bindings.recent or {} do if chord == "ctrl+alt+r" then found_recent = true end end
 check(found_recent, "shortcuts? reports the chords bound to recent")
+
+-- Ending idle chats: only an OMP chat quiet past the threshold, off screen and with nothing to
+-- lose ends. Its tab goes with it, except a session's last.
+do
+    local HOUR = 3600000
+    local function dock(...) return {main = {id = "dock", k = "col", p = {}, c = {...}}} end
+    local function row(role, p, k) p = p or {}; p.role = role; return {id = role, k = k or "row", p = p} end
+    local quiet_dock = dock(row("omp.composer.chips", {hidden = true}), {id = "input", k = "editor", p = {text = ""}}, row("omp.tray.card", {status = "done"}))
+    local cases = {
+        {id = 11, ends = true, why = "an idle chat past the threshold ends"},
+        {id = 12, state = "working", why = "a working chat stays"},
+        {id = 13, state = "waiting_input", why = "a chat waiting for an answer stays"},
+        {id = 14, quiet = HOUR, why = "a chat with recent output stays"},
+        {id = 15, typed = true, why = "OMP typed into the user's own shell stays"},
+        {id = 16, unread = "done", why = "an unread chat stays"},
+        {id = 17, unread = "failed", why = "a failed turn nobody saw stays"},
+        {id = 18, tree = dock({id = "jobs", k = "col", c = {row("omp.hud.job", {status = "running"})}}), why = "a chat with a background job stays, though OMP says idle"},
+        {id = 19, tree = dock(row("omp.tray.card", {status = "running"})), why = "a chat with a subagent at work stays"},
+        {id = 20, tree = dock(row("omp.tray.card", {status = "queued"})), why = "a chat with a queued subagent stays"},
+        {id = 21, tree = dock(row("omp.composer.focus")), why = "a chat showing a subagent stays: its job rows are hidden"},
+        {id = 22, tree = dock({id = "input", k = "editor", p = {text = "草稿"}}), why = "a chat with an unsent draft stays"},
+        {id = 23, tree = dock(row("omp.composer.chips")), why = "a chat with unsent attachments stays"},
+        {id = 24, tree = {main = {id = "dock", k = "col", more = 3}}, why = "a chat whose dock came back cut short stays"},
+        {id = 25, tree = {main = {id = "main", k = "col"}}, why = "a chat without a dock stays"},
+        {id = 26, tree = "boom", why = "a chat whose dock cannot be read stays"},
+        {id = 27, awake = true, why = "a pane pinned awake stays"},
+        {id = 28, other = true, why = "an agent other than OMP stays"},
+        {id = 29, shown = true, why = "a chat on screen in another window stays"},
+        {id = 30, locked = true, why = "a chat in a locked session stays"},
+        {id = 31, beside = true, ends = true, why = "an idle chat beside another block ends"},
+        {id = 32, last = true, ends = true, title = "omp", why = "an idle chat in a session's last tab ends"},
+        {id = 33, ends = true, refuses = true, why = "a chat Tern refuses to end is reported"},
+    }
+    local stopped, closed, tree_of, refuse = {}, {}, {}, {}
+    -- The listing still says tab 1 is off screen: the user came to it a moment later.
+    local main_tabs, locked_tabs, last_tabs, tabs_json = {1}, {}, {}, {{id = 1, shown = false, blocks = {}}}
+    listing = {panes = {{pane = 1, omp_session_file = "/s/1.jsonl", quiet_ms = 9 * HOUR, title = "正在看"}}, sessions = {{name = "S", tabs = tabs_json}}}
+    panes = {{pane = 100, block = KIND, tab = 1}, {pane = 1, tab = 1, focused = true}}
+    agents = {{pane = 1, state = "idle", command = "omp"}}
+    tree_of[1] = quiet_dock
+    for _, c in cases do
+        table.insert(panes, {pane = 1000 + c.id, block = KIND, tab = c.id})
+        table.insert(panes, {pane = c.id, tab = c.id})
+        if c.beside then table.insert(panes, {pane = 2000 + c.id, tab = c.id}) end
+        table.insert(listing.panes, {pane = c.id, omp_session_file = if c.other then nil else "/s/" .. c.id .. ".jsonl", quiet_ms = c.quiet or 3 * HOUR, keep_awake = c.awake == true, title = c.title or "会话" .. c.id, cwd = "/w/乙"})
+        table.insert(agents, {pane = c.id, state = c.state or "idle", command = if c.typed then nil else "omp"})
+        table.insert(tabs_json, {id = c.id, shown = c.shown == true, blocks = {}})
+        table.insert(if c.locked then locked_tabs elseif c.last then last_tabs else main_tabs, c.id)
+        tree_of[c.id] = c.tree or quiet_dock
+        refuse[c.id] = c.refuses
+    end
+    cx.session.sessions = function() return {{id = 1, current = true, locked = false, tabs = main_tabs}, {id = 2, locked = true, tabs = locked_tabs}, {id = 3, locked = false, tabs = last_tabs}} end
+    cx.session.tab_of = function(_, pane) for _, p in panes do if p.pane == pane then return p.tab end end return nil end
+    cx.session.surface = function(_, pane, opts)
+        check(opts.root == "dock", "only the dock is read")
+        if tree_of[pane] == "boom" then error("no surface") end
+        return tree_of[pane]
+    end
+    cx.agents.stop = function(_, pane) if refuse[pane] then error("refused") end; stopped[pane] = true end
+    cx.layout.close = function(_, pane) closed[pane] = true end
+    focused = 1
+    fire("agent_finished", {pane = 16, result = "done"}, cx)
+    fire("agent_finished", {pane = 17, result = "failed"}, cx)
+    local function sweep() skew += 61; poll() end
+
+    sweep()
+    check(next(stopped) == nil, "without a threshold nothing ends")
+
+    -- The preview names what a threshold would end, and ends nothing.
+    table.clear(sent)
+    open_link("tern-projects-zh://idle?minutes=120", 100)
+    check(take("idle-preview")[100] == nil, "an unfocused panel gets no preview")
+    focused = 100
+    open_link("tern-projects-zh://idle?minutes=120", 100)
+    local seen = take("idle-preview")[100]
+    check(seen.minutes == 120 and seen.error == nil and table.concat(seen.titles, ",") == "会话11,会话31,omp · 乙,会话33", "the preview names the chats that would end")
+    check(next(stopped) == nil, "a preview ends nothing")
+    focused = 1
+
+    kv["tpzh-idle-minutes"] = 120
+    table.clear(toasts); table.clear(warnings)
+    poll()
+    check(next(stopped) == nil, "the sweep waits out its minute")
+    sweep()
+    check(stopped[1] == nil, "the chat in the focused tab stays, even when the listing is older than the switch")
+    for _, c in cases do
+        check((stopped[c.id] == true) == (c.ends == true and not c.refuses), c.why)
+        check((closed[1000 + c.id] == true) == (c.id == 11), "only a tab left with just its sidebar closes: " .. c.id)
+    end
+    check(closed[2031] == nil, "a block beside an ended chat stays")
+    check(#toasts == 1 and toasts[1].text == "已结束 3 个空闲会话" and string.find(toasts[1].sub, "会话11、会话31、omp · 乙", 1, true) ~= nil, "one toast counts and names the ended chats")
+    check(#warnings == 1 and string.find(warnings[1], "pane 33", 1, true) ~= nil, "a refused end is logged")
+    cx.agents.stop = function() error("still refused") end
+    table.clear(toasts)
+    sweep()
+    check(#toasts == 0, "no toast when nothing ended")
+    cx.session.sessions = function() error("boom") end
+    sweep(); poll()
+    check(true, "a failing sweep does not stop the live poll")
+end
 print("Live state (window): " .. tostring(assertions) .. " assertions passed (no terminal or window)")
 '''
 
@@ -969,6 +1073,49 @@ end
 check(fail_mr.unread == true and fail_mr.snooze_until_ms ~= nil, "a failed mark-read save keeps unread and snooze_until_ms")
 check(m.rows["attn:omp:mr_fail"] ~= nil, "a failed mark-read save leaves the chat in 需要你")
 table.clear(requests); table.clear(pending)
+
+-- Ending idle chats: the threshold lives in tern.kv; the window says what it would end first.
+do
+    local g = panel.init(cx, {"settings", "/tmp/proj"}, nil)
+    flush()
+    local KEY, late = "tpzh-idle-minutes", nil
+    tern.timer = function(ms, fn) if ms == 3000 then late = fn end; return {cancel = function() end} end
+    local function act(name, value) panel.event(g, {ev = "action", act = name, value = value}, cx) end
+    local function choose(id) act("idle-picker"); g.picker.selected = id; act("choose") end
+    local function answer(data) panel.event(g, {ev = "action", act = "idle-preview", value = data}, cx) end
+    local function shows(text)
+        for _, n in nodes(g) do if n.props.text == text or n.props.label == text then return true end end
+        return false
+    end
+    table.clear(opened); table.clear(toasts_p)
+    act("idle-picker")
+    check(g.picker.kind == "idle" and g.picker.selected == "0", "with no threshold the picker starts at 关")
+    act("close")
+    choose("120")
+    check(opened[#opened] == "tern-projects-zh://idle?minutes=120" and kv[KEY] == nil, "a threshold is not saved before the window answers")
+    answer({minutes = 60, titles = {}})
+    check(kv[KEY] == nil, "an answer to another question is ignored")
+    answer({minutes = 120, titles = {"甲", "乙"}})
+    check(g.confirm and g.confirm.kind == "idle" and kv[KEY] == nil, "chats that would end at once are confirmed first")
+    act("confirm", "cancel")
+    check(g.confirm == nil and kv[KEY] == nil, "cancel saves nothing")
+    choose("120"); answer({minutes = 120, titles = {"甲"}}); act("confirm", "idle-confirm")
+    check(g.confirm == nil and kv[KEY] == 120, "confirming saves the threshold")
+    check(shows("2 小时"), "Settings shows the saved threshold")
+    late()
+    check(toasts_p[#toasts_p] ~= "设置没有保存", "an answered question does not time out")
+    choose("480"); answer({minutes = 480, titles = {}})
+    check(kv[KEY] == 480 and g.confirm == nil, "with nothing to end the threshold is saved at once")
+    choose("60"); answer({minutes = 60, error = "x"})
+    check(kv[KEY] == 480 and toasts_p[#toasts_p] == "设置没有保存", "an error keeps the old threshold and says so")
+    choose("60"); late()
+    check(kv[KEY] == 480 and toasts_p[#toasts_p] == "设置没有保存", "no answer keeps the old threshold and says so")
+    answer({minutes = 60, titles = {}})
+    check(kv[KEY] == 480, "an answer after the timeout is ignored")
+    table.clear(opened)
+    choose("0")
+    check(kv[KEY] == nil and #opened == 0, "turning it off needs no question")
+end
 
 print("Live state (panel): " .. tostring(assertions) .. " assertions passed (no model or network)")
 '''
