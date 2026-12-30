@@ -84,6 +84,7 @@ cx = {
         panes = function() return panes end,
         tabs = function() return {{id = 1, position = 1, cwd = "/a"}, {id = 2, position = 2, cwd = "/b"}, {id = 3, position = 3, cwd = "/c"}} end,
         focused = function() return focused end,
+        tab_of = function(_, pane) for _, p in panes do if p.pane == pane then return p.tab end end return nil end,
         layout = function(_, tab) return layouts[tab] end,
         event = function(_, pane, ev)
             if fail_event[pane] and fail_event[pane][ev.act] then error("pane not running") end
@@ -184,7 +185,7 @@ got = take("live-state")
 check(runs == before, "a state change does not wait for a poll")
 check(got[100] and entry(got[100], "/s/omp-aaa.jsonl").state == "idle" and got[200] and entry(got[200], "/s/omp-aaa.jsonl").state == "idle", "a state change reaches every sidebar at once")
 
--- Unread: a turn that ends while its pane is not focused stays marked until that pane is focused.
+-- Unread: a turn that ends out of view stays marked until its chat comes into view.
 fire("agent_finished", {pane = 2, result = "done"}, cx)
 got = take("live-state")
 check(entry(got[100], "claude --resume bbb").unread == true and entry(got[200], "claude --resume bbb").unread == true, "a turn ending in an unfocused pane is unread in every sidebar")
@@ -194,6 +195,18 @@ check(next(take("live-state")) == nil, "a turn ending in the focused pane is not
 fire("focus", {pane = 2, tab = 2}, cx)
 got = take("live-state")
 check(got[100] and entry(got[100], "claude --resume bbb").unread == nil, "focusing the pane clears unread at once")
+-- A tab left through its sidebar gives the sidebar the focus again: the chat beside it is in view then.
+fire("agent_finished", {pane = 2, result = "done"}, cx)
+fire("focus", {pane = 100, tab = 1}, cx)
+got = take("live-state")
+check(entry(got[100], "claude --resume bbb").unread == true, "focusing another tab's sidebar leaves the turn unread")
+fire("focus", {pane = 200, tab = 2}, cx)
+got = take("live-state")
+check(got[100] and entry(got[100], "claude --resume bbb").unread == nil, "focusing the sidebar beside the chat clears unread")
+focused = 200
+fire("agent_finished", {pane = 2, result = "done"}, cx)
+check(next(take("live-state")) == nil, "a turn ending beside the focused sidebar is not unread")
+focused = 1
 fire("agent_finished", {pane = 2, result = "failed"}, cx)
 fire("agent_finished", {pane = 2, result = "exited"}, cx)
 got = take("live-state")
@@ -417,6 +430,17 @@ check(#ritems == 2 and ritems[1].pane == 2 and ritems[2].pane == 1, "recent list
 check(ritems[1].label == "标题二" and ritems[2].label == "标题一", "recent item labels are the listing titles")
 check(ritems[1].detail == "会话二 · 等待输入" and ritems[2].detail == "会话一 · 空闲", "recent item details join session name and state word")
 check(ritems[1].icon == "terminal" and ritems[1].pane == 2, "recent items carry icon terminal and pane")
+local function word_after(result, state)
+    agents[2].state = state
+    fire("agent_finished", {pane = 2, result = result}, cx)
+    table.clear(picks)
+    commands.recent.run(cx)
+    return string.match(picks[1].items[1].detail, "· (.+)$")
+end
+check(word_after("done", "idle") == "完成" and word_after("failed", "idle") == "失败" and word_after("done", "working") == "工作中", "recent names how an unseen turn ended until the chat works again")
+agents[2].state = "waiting_input"
+fire("focus", {pane = 2, tab = 2}, cx)
+take("live-state")
 focused = 2
 table.clear(picks)
 commands.recent.run(cx)
@@ -657,15 +681,15 @@ panel.event(s, {ev = "action", act = "live-state", value = {
 }}, cx)
 local waits = item(s, "project:1:omp:m1")
 check(waits.role == "tern-projects.in-chat-away-waiting", "a chat waiting in another tab gets the away LED, nested in its project")
-check(says(waits.value, "等待输入 ") and not says(waits.value, "未读 "), "a waiting chat says so in words, and waiting outranks unread")
+check(says(waits.value, "等待输入 ") and not says(waits.value, "完成 "), "a waiting chat says so in words, and waiting outranks a finished turn")
 check(string.find(waits.title, "正在其他标签页运行（等待输入）", 1, true) ~= nil, "the tooltip names where and what state")
 local works = item(s, "project:1:omp:m2")
 check(works.role == "tern-projects.in-chat-live-working", "a chat working in this tab keeps the tinted live role")
 check(not says(works.value, "等待输入 "), "a working chat shows no waiting text")
 local idle = item(s, "project:1:omp:m3")
 check(idle.role == "tern-projects.in-chat-away", "an idle chat elsewhere gets the plain away role")
-check(says(idle.value, "未读 ") and string.find(idle.title, "未读", 1, true) ~= nil, "an unread turn is named in words and in the tooltip")
-check(not says(works.value, "未读 "), "a chat without an unread turn shows no unread text")
+check(says(idle.value, "完成 ") and string.find(idle.title, "完成", 1, true) ~= nil, "a finished turn nobody saw is named in words and in the tooltip")
+check(not says(works.value, "完成 "), "a chat without an unseen turn shows no finished text")
 check(item(s, "project:1:omp:m4").role == "tern-projects.in-chat", "a chat with no pane stays plain")
 check(stat(s, "工作中") and not stat(s, "运行中"), "the third readout is labelled 工作中, not 运行中")
 local function stat_box(p, label)
@@ -678,7 +702,7 @@ check(s.stat_shown[3] == "1" and count_of(s, "工作中") == "1" and s.stat_show
 local work_btn = stat_box(s, "工作中")
 check(work_btn.kind == "button" and work_btn.props.attrs["aria-expanded"] == "false", "工作中 is a collapsed button while an agent works")
 check(stat(s, "等待输入"), "the waiting readout appears while an agent waits")
--- Chats that need you in another tab lead the list: waiting first, then unread; this tab's chats are on screen.
+-- Chats that need you in another tab lead the list: waiting first, then finished; this tab's chats are on screen.
 local attn = s.rows["h:attention"]
 check(attn ~= nil and attn.ref.label == "需要你" and attn.ref.value == "2 会话", "the 需要你 section leads and counts its chats")
 local i_wait, i_unread, i_projects = table.find(s.order, "attn:omp:m1"), table.find(s.order, "attn:omp:m3"), table.find(s.order, "h:projects")
@@ -700,7 +724,10 @@ panel.event(s, {ev = "action", act = "live-state", value = {
 check(item(s, "project:1:omp:m1").role == "tern-projects.in-chat-live", "a pane in this tab wins over the same chat elsewhere")
 check(s.rows["h:attention"] == nil and s.rows["attn:omp:m1"] == nil, "the section leaves once nothing elsewhere needs you")
 check(not stat(s, "等待输入") and s.stat_shown[4] == "0", "the waiting readout leaves once no agent waits")
--- A folded group names its most urgent chat state; expanded, the rows do.
+-- A folded group names its most urgent chat state; expanded, the rows do, and the group only names unseen turns.
+local function name_class(s, key)
+    for _, n in nodes(s) do if n.kind == "item" and n.props.key == key then return n.children[1].children[1].props.class end end
+end
 local function folded(s) panel.event(s, {ev = "action", act = "activate", value = "project%3A1"}, cx) end
 check(item(s, "project:1").value == "4", "an expanded group shows its chat count and leaves states to its rows")
 check(string.find(item(s, "project:1").title, "4 个会话", 1, true) ~= nil, "the group tooltip names the count")
@@ -720,11 +747,31 @@ panel.event(s, {ev = "action", act = "live-state", value = {
     {key = "/home/.omp/m2.jsonl", state = "working"},
     {key = "/home/.omp/m4.jsonl", state = "idle", unread = true},
 }}, cx)
-check(says(item(s, "project:1").value, "工作中 2"), "working outranks unread and carries its count")
+local done_group = item(s, "project:1")
+check(says(done_group.value, "完成") and string.find(done_group.title, "完成：1 个会话", 1, true) ~= nil, "a finished chat outranks working ones on a folded group")
+check(name_class(s, "project:1") == "tp-name-t done", "and colours the group's name")
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "working"},
+    {key = "/home/.omp/m2.jsonl", state = "working"},
+    {key = "/home/.omp/m4.jsonl", state = "idle"},
+}}, cx)
+check(says(item(s, "project:1").value, "工作中 2") and name_class(s, "project:1") == "tp-name-t", "once seen, the group says how many chats work")
 panel.event(s, {ev = "action", act = "live-state", value = {{key = "/home/.omp/m4.jsonl", state = "idle", unread = true}}}, cx)
-check(says(item(s, "project:1").value, "未读"), "an unread turn shows when nothing runs")
+check(says(item(s, "project:1").value, "完成"), "a finished turn shows when nothing runs")
 panel.event(s, {ev = "action", act = "live-state", value = {{key = "/home/.omp/m4.jsonl", state = "idle"}}}, cx)
 check(item(s, "project:1").value == "4", "an idle, read group shows only its chat count")
+folded(s)
+panel.event(s, {ev = "action", act = "live-state", value = {
+    {key = "/home/.omp/m1.jsonl", state = "waiting_input"},
+    {key = "/home/.omp/m2.jsonl", state = "working"},
+    {key = "/home/.omp/m4.jsonl", state = "idle", unread = true},
+}}, cx)
+check(item(s, "project:1:omp:m4") ~= nil and says(item(s, "project:1").value, "完成") and name_class(s, "project:1") == "tp-name-t done", "an expanded group says a chat finished and leaves the rest to its rows")
+panel.event(s, {ev = "action", act = "live-state", value = {{key = "/home/.omp/m4.jsonl", state = "idle", unread = true, failed = true}}}, cx)
+check(says(item(s, "project:1").value, "失败") and name_class(s, "project:1") == "tp-name-t", "an expanded group says a turn failed, without the finished colour")
+panel.event(s, {ev = "action", act = "live-state", value = {{key = "/home/.omp/m4.jsonl", state = "idle"}}}, cx)
+check(item(s, "project:1").value == "4", "an expanded group goes back to its count once the turn is seen")
+folded(s)
 -- 全部收起 shows while a project is open and folds every project.
 local function button(s, key) for _, n in nodes(s) do if n.kind == "button" and n.props.key == key then return n end end end
 check(button(s, "collapse-all") == nil, "全部收起 hides while every project is folded")
@@ -879,8 +926,8 @@ live_send(w, {{key = "/s/m4.jsonl", state = "idle"}})
 check(count_of(w, "工作中") == "0" and stat_box(w, "工作中").kind == "div", "工作中 is a plain div when no agent works")
 
 -- Unlisted count: listed chats (in 需要你 or working in two panes) never add to unlisted.
-live_send(w, {{key = "/s/m1.jsonl", state = "working", unread = true}})
-check(w.rows["attn:omp:m1"] ~= nil and w.rows["work:rest"] == nil, "a working chat listed in 需要你 is not counted as unlisted")
+live_send(w, {{key = "/s/m1.jsonl", state = "waiting_input"}, {key = "/other/m1.jsonl", state = "working"}})
+check(w.rows["attn:omp:m1"] ~= nil and w.rows["work:rest"] == nil, "a chat listed in 需要你 that works in another pane is not counted as unlisted")
 live_send(w, {{key = "/s/m2.jsonl", state = "working"}, {key = "/other/m2.jsonl", state = "working"}})
 check(w.rows["work:rest"] == nil, "a chat working in two panes is not counted as unlisted")
 live_send(w, {{key = "pwsh.exe --unknown", state = "working"}})
@@ -923,7 +970,7 @@ live_send(w, {
 local v_m2 = item(w, "project:1:omp:m2").value
 check(says(v_m2, "失败 ") and v_m2[1].props.class == "error", "a failed turn reads 失败 with class error")
 local iw, ifail, iun = table.find(w.order, "attn:omp:m1"), table.find(w.order, "attn:omp:m2"), table.find(w.order, "attn:omp:m3")
-check(iw and ifail and iun and iw < ifail and ifail < iun, "需要你 orders 等待输入, 失败, 未读")
+check(iw and ifail and iun and iw < ifail and ifail < iun, "需要你 orders 等待输入, 失败, 完成")
 panel.event(w, {ev = "action", act = "live-state", value = {{key = "/s/m3.jsonl", state = "working"}, {key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}}}, cx)
 folded(w)
 check(says(item(w, "project:1").value, "失败"), "a folded project says 失败")
@@ -932,9 +979,11 @@ check(says(item(w, "project:1").value, "失败") and not says(item(w, "project:1
 panel.event(w, {ev = "action", act = "activate", value = "project%3A1"}, cx)
 live_send(w, {{key = "/s/m2.jsonl", state = "working", unread = true, failed = true}})
 local work_m2 = item(w, "project:1:omp:m2")
-check(not says(work_m2.value, "失败 ") and not says(work_m2.value, "未读 "), "a working turn supersedes its failed and unread marks")
+check(not says(work_m2.value, "失败 ") and not says(work_m2.value, "完成 "), "a working turn supersedes how the last one ended")
+live_send(w, {{key = "/s/m2.jsonl", state = "working", unread = true}})
+check(not says(item(w, "project:1:omp:m2").value, "完成 ") and w.rows["attn:omp:m2"] == nil, "a chat that works again is not finished")
 
--- 已到时间 stands after 失败 and before 未读.
+-- 已到时间 stands after 失败 and 完成, and before 未读.
 local failed_chat = {uid = "omp:f1", id = "f1", agent = "omp", title = "Failed", cwd = "/tmp/proj", updated_ms = 60}
 local unread_chat = {uid = "omp:u1", id = "u1", agent = "omp", title = "Unread", cwd = "/tmp/proj", updated_ms = 50, unread = true}
 chats[#chats + 1] = failed_chat
@@ -949,9 +998,9 @@ marked_chats = {unread_chat, chats[#chats]}
 follow(m, "refresh"); flush()
 check(m.rows["attn:omp:u1"] ~= nil, "a chat marked unread by hand is in 需要你 even with an empty live payload")
 check(m.rows["attn:omp:due2"] ~= nil, "a due chat is listed in 需要你")
-live_send(m, {{key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}})
-local i_f, i_d, i_u = table.find(m.order, "attn:omp:m2"), table.find(m.order, "attn:" .. chats[#chats].uid), table.find(m.order, "attn:omp:u1")
-check(i_f and i_d and i_u and i_f < i_d and i_d < i_u, "需要你 orders 失败 before 已到时间 before 未读")
+live_send(m, {{key = "/s/m2.jsonl", state = "idle", unread = true, failed = true}, {key = "/s/m3.jsonl", state = "idle", unread = true}})
+local i_f, i_n, i_d, i_u = table.find(m.order, "attn:omp:m2"), table.find(m.order, "attn:omp:m3"), table.find(m.order, "attn:" .. chats[#chats].uid), table.find(m.order, "attn:omp:u1")
+check(i_f and i_n and i_d and i_u and i_f < i_n and i_n < i_d and i_d < i_u, "需要你 orders 失败, 完成, 已到时间, 未读")
 check(says(item(m, "attn:omp:u1").value, "未读 "), "hand-marked unread row reads 未读")
 check(says(item(m, "attn:" .. chats[#chats].uid).value, "已到时间 "), "due row reads 已到时间")
 check(menu_has(m, "attn:omp:u1", "mark-read") and not menu_has(m, "attn:omp:u1", "mark-unread"), "a marked chat's menu offers mark-read, not mark-unread")
@@ -1074,6 +1123,24 @@ end
 check(fail_mr.unread == true and fail_mr.snooze_until_ms ~= nil, "a failed mark-read save keeps unread and snooze_until_ms")
 check(m.rows["attn:omp:mr_fail"] ~= nil, "a failed mark-read save leaves the chat in 需要你")
 table.clear(requests); table.clear(pending)
+
+-- A turn that ends runs the index at once: its chat may be new to it, and its project moves up.
+do
+    local r = open_at("/tmp/proj")
+    local indexed = 0
+    modules.cli.run = function(args, _, cb) if args[1] == "index" then indexed += 1 end; if cb then cb({}) end end
+    local function turn(state, unread) live_send(r, {{key = "/s/new.jsonl", state = state, unread = unread}}); flush() end
+    turn("working"); turn("waiting_input"); turn("working")
+    check(indexed == 0, "a turn that runs or waits leaves the index alone")
+    table.insert(chats, 1, {uid = "omp:new", id = "new", agent = "omp", title = "New", cwd = "/tmp/proj", updated_ms = 500})
+    turn("idle", true)
+    check(indexed == 1 and r.rows["attn:omp:new"] ~= nil, "a finished chat the index did not know is in 需要你 at once")
+    follow(r, "shown", "1 win"); follow(r, "shown", "0 win")
+    turn("working"); turn("idle", true)
+    check(indexed == 1, "a sidebar no window shows leaves the index alone")
+    follow(r, "shown", "1 win"); flush()
+    check(indexed == 2, "and catches up when shown")
+end
 
 -- Ending idle chats: the threshold lives in tern.kv; the window says what it would end first.
 do

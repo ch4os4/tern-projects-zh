@@ -397,7 +397,8 @@ fn projection(
             if hidden && keep != Some(p.id.as_str()) {
                 continue;
             }
-			let updated = matching.first().map(|s| s.updated_ms).unwrap_or(0);
+			// The panel sorts by this: a project without chats counts from when it was made, not from 1970.
+			let updated = matching.first().map(|s| s.updated_ms).unwrap_or(p.created_ms);
 			let usage = usage_json(&matching);
 			let (page_sessions, root_count) = tree_slice(&matching, per as usize);
 			result.push((!matching.is_empty(),updated,p.created_ms,p.id.parse::<i64>()?,json!({"id":p.id,"name":p.name,"icon":p.icon,"folders":p.folders,"default_harness":p.default_harness,"default_model":p.default_model,"hidden":hidden,"count":root_count,"updated_ms":updated,"sessions":page_sessions,"usage":usage})));

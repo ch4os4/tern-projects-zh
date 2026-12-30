@@ -203,6 +203,8 @@
 		.sf-item[data-role^="tern-projects.project"] .sf-item-detail { display: none; }
 		.tp-name { display: flex; align-items: center; gap: 2px; min-width: 0; font-weight: 600; }
 		.tp-name-t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		/* A finished chat the user has not seen yet; the row's value says it in words. */
+		.tp-name-t.done { color: var(--accent-ink); }
 		.tp-name .tp-row-new { margin-left: -24px; opacity: 0; color: var(--t2); pointer-events: none; }
 		.sf-item:hover .tp-row-new,
 		.sf-item.sel .tp-row-new,

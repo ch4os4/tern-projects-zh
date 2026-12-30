@@ -40,7 +40,7 @@ tern = {
 local global_recent = {{uid = "all-1", title = "All one"}, {uid = "all-2", title = "All two"}}
 local scoped_recent = {{uid = "repo-1", title = "Repo one"}}
 local projects, dirs, pins, snapshot_error = {}, nil, nil, nil
-local manual = nil
+local manual, sort = nil, nil
 local calls, pending = {}, {}
 local modules = {picker = {}, resume = {}, updates = {get = function() return {} end, subscribe = function() return function() end end}}
 modules.cli = {
@@ -58,7 +58,7 @@ local function answer(job)
     local p = job.payload
     if p.op == "snapshot" then
         if snapshot_error then job.cb(nil, snapshot_error); return end
-        job.cb({projects = if p.view == "discovered" and dirs then dirs else projects, settings = {pinned_projects = pins, project_order = manual}, pinned = {}, recent = if p.recent_cwd then table.clone(scoped_recent) else table.clone(global_recent)}, nil)
+        job.cb({projects = if p.view == "discovered" and dirs then dirs else projects, settings = {pinned_projects = pins, project_order = manual, project_sort = sort}, pinned = {}, recent = if p.recent_cwd then table.clone(scoped_recent) else table.clone(global_recent)}, nil)
     elseif p.op == "project-order" then
         job.cb({settings = {pinned_projects = if p.pinned then p.keys else pins, project_order = if p.pinned then manual else p.keys}}, nil)
     else
@@ -258,7 +258,7 @@ local function pick(s, key, id)
     panel.event(s, {ev = "action", id = "main.rows." .. key, act = id}, cx)
     return calls[#calls]
 end
-check(order(pinner) == "project:1 project:2 discovered:/tmp/a discovered:/tmp/b", "without pins, projects precede folders")
+check(order(pinner) == "project:1 project:2 discovered:/tmp/a discovered:/tmp/b", "rows of the same age keep the backend's order")
 local sent = pick(pinner, "discovered:/tmp/b", "pin-project")
 check(sent.op == "project-pin" and sent.key == "discovered:/tmp/b" and sent.pinned == true, "the menu pins the clicked folder")
 pins = {"discovered:/tmp/b", "project:gone", "project:2"}; flush()
@@ -267,6 +267,16 @@ sent = pick(pinner, "project:2", "unpin-project")
 check(sent.op == "project-pin" and sent.key == "project:2" and sent.pinned == false, "a pinned row offers unpin")
 pins = {"discovered:/tmp/b"}; flush()
 check(order(pinner) == "discovered:/tmp/b project:1 project:2 discovered:/tmp/a", "an unpinned project returns to its place")
+-- Below the pins the newest activity leads, whichever list a row came from.
+projects[1].updated_ms, dirs[1].updated_ms, projects[2].updated_ms = 10, 20, 30
+action(pinner, "reload"); flush()
+check(order(pinner) == "discovered:/tmp/b project:2 discovered:/tmp/a project:1", "a folder with newer chats stands above an older project")
+sort = "created"
+action(pinner, "reload"); flush()
+check(order(pinner) == "discovered:/tmp/b project:1 project:2 discovered:/tmp/a", "by creation the backend's order stands")
+sort = nil
+projects[1].updated_ms, dirs[1].updated_ms, projects[2].updated_ms = nil, nil, nil
+action(pinner, "reload"); flush()
 -- Dragging a project's name saves a manual order; pinned rows and the others sort apart.
 do
     local function find(n, key)

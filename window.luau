@@ -27,7 +27,7 @@ local follow_warned: { [number]: boolean } = {}
 local live_warned: { [number]: boolean } = {}
 -- Each tab's sidebar share as last seen. A share that moved since then is a user's drag.
 local seen_share: { [number]: number? } = {}
--- Agent panes whose turn ended while another pane had focus: unread until the pane is focused.
+-- Agent panes whose turn ended out of the user's view: unread until the chat comes into view.
 -- Each value names how the unseen turn ended: "done" or "failed".
 local unread: { [number]: string } = {}
 -- A sidebar in a tab this window does not show rests: it stops repainting and refreshing. Each
@@ -294,6 +294,14 @@ local function visit(pane: number)
 	visits[51] = nil
 end
 
+-- Whether focus on `focused` puts the chat in `pane` before the user: the chat itself, or the sidebar beside
+-- it. A tab left through its sidebar gives the sidebar the focus again when the user comes back.
+local function in_view(cx: WindowCx, pane: number, focused: number?): boolean
+	if pane == focused then return true end
+	local p = find_pane(cx, focused)
+	return p ~= nil and p.block == KIND and p.tab ~= nil and p.tab == cx.session:tab_of(pane)
+end
+
 tern.on("focus", function(ev, cx)
 	local tab = tab_id(cx, ev.tab)
 	ensure(cx, tab)
@@ -304,10 +312,14 @@ tern.on("focus", function(ev, cx)
 		visit(p.pane)
 		follow_chat(cx, p.tab, p.pane, true)
 	end
-	if ev.pane ~= nil and unread[ev.pane] then
-		unread[ev.pane] = nil
-		publish_again(cx)
+	local read = false
+	for pane in unread do
+		if in_view(cx, pane, ev.pane) then
+			unread[pane] = nil
+			read = true
+		end
 	end
+	if read then publish_again(cx) end
 end)
 
 tern.on("tab_created", function(ev, cx)
@@ -636,10 +648,10 @@ tern.on("agent_state", function(_ev, cx)
 	publish_again(cx)
 end)
 
--- A turn that ends while its pane is not focused is unread until that pane gets focus; an agent
--- that exits or closes is no longer unread.
+-- A turn that ends out of view is unread until its chat comes into view; an agent that exits or
+-- closes is no longer unread.
 tern.on("agent_finished", function(ev, cx)
-	if (ev.result == "done" or ev.result == "failed") and cx.session:focused() ~= ev.pane then
+	if (ev.result == "done" or ev.result == "failed") and not in_view(cx, ev.pane, cx.session:focused()) then
 		unread[ev.pane] = ev.result
 	else
 		unread[ev.pane] = nil
@@ -693,9 +705,9 @@ tern.command({
 			if type(label) ~= "string" or label == "" then label = fmt.basename(a.cwd or "") end
 			local word = "空闲"
 			if a.state == "waiting_input" then word = "等待输入"
-			elseif unread[a.pane] == "failed" and a.state ~= "working" then word = "失败"
-			elseif unread[a.pane] ~= nil then word = "未读"
-			elseif a.state == "working" then word = "工作中" end
+			elseif a.state == "working" then word = "工作中"
+			elseif unread[a.pane] == "failed" then word = "失败"
+			elseif unread[a.pane] ~= nil then word = "完成" end
 			local sname = sname_of[a.pane]
 			table.insert(items, { label = label, detail = if type(sname) == "string" and sname ~= "" then sname .. " · " .. word else word, icon = "terminal", pane = a.pane })
 		end

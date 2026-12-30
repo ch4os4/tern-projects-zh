@@ -95,7 +95,7 @@ end
 
 -- A chat runs in some pane when that pane's key names its session id. Returns state, here,
 -- unread and failed across its live panes; a pane in this tab wins over one elsewhere, and a
--- working state supersedes an earlier failure and its unread turn.
+-- working state supersedes how the last turn ended.
 local triage = {}
 local function live_state(s: any, chat: any): (string?, boolean, boolean, boolean)
 	local id = string.match(chat.uid or "", "^[^:]+:(.+)$") or ""
@@ -109,7 +109,7 @@ local function live_state(s: any, chat: any): (string?, boolean, boolean, boolea
 			elseif state == nil then state = entry.state or "idle" end
 		end
 	end
-	if failed and state == "working" then unread, failed = false, false end
+	if state == "working" then unread, failed = false, false end
 	return state, here, unread, failed
 end
 
@@ -120,8 +120,9 @@ end
 function triage.chat_mark(chat: any, state: string?, unread: boolean, failed: boolean): (string?, string?)
 	if state == "waiting_input" then return "等待输入", "warning" end
 	if failed then return "失败", "error" end
+	if unread then return "完成", "accent" end
 	if triage.is_due(chat) then return "已到时间", "accent" end
-	if unread or chat.unread == true then return "未读", "accent" end
+	if chat.unread == true then return "未读", "accent" end
 	return nil, nil
 end
 
@@ -129,12 +130,13 @@ end
 -- included) that 需要你 does not. Returns (attention, working, unlisted, signature).
 -- shortcut: live-only chats the panel holds (marked always; pinned, groups, Recents, snoozed while live) are counted for 工作中; only marked chats appear in 需要你 without a pane.
 local function attention_chats(s: any): ({any}, {any}, number, string)
-	local waiting, failed, due, unseen, working, seen = {}, {}, {}, {}, {}, {}
+	local waiting, failed, finished, due, unseen, working, seen = {}, {}, {}, {}, {}, {}, {}
 	local function rank(chat: any, state: string?, here: boolean, unread: boolean, is_failed: boolean)
 		local label = triage.chat_mark(chat, state, unread, is_failed)
 		if label and not here then
 			if label == "等待输入" then table.insert(waiting, chat)
 			elseif label == "失败" then table.insert(failed, chat)
+			elseif label == "完成" then table.insert(finished, chat)
 			elseif label == "已到时间" then table.insert(due, chat)
 			else table.insert(unseen, chat) end
 		elseif state == "working" then
@@ -156,6 +158,7 @@ local function attention_chats(s: any): ({any}, {any}, number, string)
 	end
 	local attention = waiting
 	table.move(failed, 1, #failed, #attention + 1, attention)
+	table.move(finished, 1, #finished, #attention + 1, attention)
 	table.move(due, 1, #due, #attention + 1, attention)
 	table.move(unseen, 1, #unseen, #attention + 1, attention)
 	local unlisted = 0
@@ -412,8 +415,9 @@ local function fig_wake(s: any)
 	if ms then s.fig_timer = tern.timer(ms, function() fig_loop(s) end) end
 end
 -- Agent state transitions per live pane key, from the window's polls: the agent strip's data.
-local function record_live(s: any, entries: {any})
-	local now = os.time()
+-- Returns whether a turn ended.
+local function record_live(s: any, entries: {any}): boolean
+	local now, ended = os.time(), false
 	local seen: {[string]: boolean} = {}
 	for _, e in entries do
 		if type(e.key) == "string" then
@@ -422,6 +426,7 @@ local function record_live(s: any, entries: {any})
 			if not h then h = {}; s.live_hist[e.key] = h end
 			local state = e.state or "idle"
 			if #h == 0 or h[#h].state ~= state then
+				if #h > 0 and h[#h].state == "working" and state ~= "waiting_input" then ended = true end
 				table.insert(h, {t = now, state = state})
 				if #h > 64 then table.remove(h, 1) end
 			end
@@ -430,6 +435,7 @@ local function record_live(s: any, entries: {any})
 	for key, h in s.live_hist do
 		if not seen[key] and #h > 0 and h[#h].state ~= "exited" then table.insert(h, {t = now, state = "exited"}) end
 	end
+	return ended
 end
 -- Readouts: chats the index holds, chats updated today (both from the readout query), agents
 -- running in any session, and agents waiting for input. Tern rolls the digits that change.
@@ -570,7 +576,8 @@ local function request(s: any, payload: any, cb: (any) -> (), channel: string?, 
 	end, if key == "launch" or key == "harnesses" then current else nil)
 end
 -- Pinned rows lead in pin order; a pin whose row is hidden or gone matches nothing. The others keep
--- the manual order once there is one, and rows it does not know yet stay ahead of it.
+-- the manual order once there is one, and rows it does not know yet stay ahead of it. Without one the
+-- newest activity leads, saved projects and folders alike; by creation, the backend's order stands.
 local function arrange(s: any, groups: {any}, settings: any): {any}
 	local pin_rank: {[string]: number}, rank: {[string]: number} = {}, {}
 	for i, key in settings.pinned_projects or {} do pin_rank[key] = i end
@@ -583,7 +590,12 @@ local function arrange(s: any, groups: {any}, settings: any): {any}
 		table.insert(if p._pin then ordered else rest, p)
 	end
 	table.sort(ordered, function(a, b) return a._pin < b._pin end)
-	table.sort(rest, function(a, b) return if a._rank ~= b._rank then a._rank < b._rank else a._at < b._at end)
+	local newest = settings.project_sort ~= "created"
+	table.sort(rest, function(a, b)
+		if a._rank ~= b._rank then return a._rank < b._rank end
+		local at, bt = a.updated_ms or 0, b.updated_ms or 0
+		return if newest and at ~= bt then at > bt else a._at < b._at
+	end)
 	return table.move(rest, 1, #rest, #ordered + 1, ordered)
 end
 -- Other tabs' sidebars take saved settings at once: a drag in a stale one would save its old order over this.
@@ -949,11 +961,12 @@ function triage.rest(s: any, resting: boolean)
 	if s.refresh_due then s.refresh_due = nil; refresh(s, true) end
 end
 local LIVE_LABEL: {[string]: string} = {working = "工作中", waiting_input = "等待输入", idle = "空闲", exited = "已退出"}
--- A folded group says which of its chats needs you most: 等待输入, 失败, 工作中, 已到时间, 未读.
+-- A folded group says which of its chats needs you most: 等待输入, 失败, 完成, 工作中, 已到时间, 未读.
+-- An open one says only how unseen turns ended: its chat rows say the rest, and can be below those shown.
 -- Returns that label, its span tone, and how many of the group's chats are in it.
 -- shortcut: counts only the chats the group lists (at most 25); a live chat older than those is missed.
-local function group_attention(s: any, p: any): (string?, string?, number)
-	local order = {"等待输入", "失败", "工作中", "已到时间", "未读"}
+local function group_attention(s: any, p: any, open: boolean): (string?, string?, number)
+	local order = if open then {"失败", "完成"} else {"等待输入", "失败", "完成", "工作中", "已到时间", "未读"}
 	local counts, tones = {}, {}
 	for _, chat in p.sessions or {} do
 		if type(chat) == "table" then
@@ -1669,7 +1682,7 @@ function triage.idle_answer(s: any, data: any)
 		c.note("OMP 会话空闲超过 " .. triage.idle_label(minutes) .. "会自动结束。对话记录保留，在侧栏点会话可以恢复。"),
 		c.note("开启后一分钟内会结束这 " .. tostring(#titles) .. " 个会话："),
 		triage.lines(titles),
-		c.note("正在显示、工作中、等待输入、未读、有后台任务或有未发送文字的会话不会结束。", "muted"),
+		c.note("正在显示、工作中、等待输入、结果还没看过、有后台任务或有未发送文字的会话不会结束。", "muted"),
 	}, buttons = {{id = "cancel", label = "取消"}, {id = "idle-confirm", label = "开启", variant = "primary"}}, focus = 1, data = {minutes = minutes}}
 end
 local function filter_picker(s: any)
@@ -2086,7 +2099,7 @@ local function menu_entries(s: any, key: string): {string}
 		if s.picked and s.picked[row.ref.uid] and next(s.picked, (next(s.picked))) ~= nil then
 			return {"picks-archive", "picks-move", "picks-snooze", "-", "picks-delete…", "-", "picks-clear"}
 		end
-		-- mark-read covers live unread too (it opens the seen route), alongside 失败 / 未读 / 已到时间.
+		-- mark-read covers an unseen turn too (it opens the seen route): 失败 / 完成 / 已到时间 / 未读.
 		local _, _, m_unread, m_failed = live_state(s, row.ref)
 		local has_mark_read = m_unread or m_failed or row.ref.unread == true or triage.is_due(row.ref)
 		local future_reminder = type(row.ref.snooze_until_ms) == "number" and row.ref.snooze_until_ms > os.time() * 1000
@@ -3579,7 +3592,7 @@ local function list_view(s: any): any
 					-- `-live` tints a chat running in this tab; `-away` marks one running in another tab or session.
 					local suffix = if state == "working" then "-working" elseif state == "waiting_input" then "-waiting" else ""
 					props.role = base .. (if here then "-live" else "-away") .. suffix
-					props.title = props.title .. " · " .. (if here then "正在此标签页运行" else "正在其他标签页运行") .. "（" .. (LIVE_LABEL[state] or state) .. "）" .. (if unread then " · 未读：这一轮结束后还没看过" else "")
+					props.title = props.title .. " · " .. (if here then "正在此标签页运行" else "正在其他标签页运行") .. "（" .. (LIVE_LABEL[state] or state) .. "）" .. (if unread and not is_failed then " · 完成：这一轮结束后还没看过" else "")
 				else
 					props.role = base
 				end
@@ -3614,16 +3627,9 @@ local function list_view(s: any): any
 				if sentence ~= "" then props.title ..= "\n" .. sentence end
 				local pr_line = pr_current_tooltip(s, root)
 				if pr_line ~= "" then props.title ..= "\n" .. pr_line end
-				-- Expanded, each chat row says its own state; folded, the group row says the most urgent one in place of the count.
-				local mark_label: string? = nil
-				local mark_tone: string? = nil
-				local mark_n = 0
-				if not open then
-					mark_label, mark_tone, mark_n = group_attention(s, r)
-					if mark_label then
-						props.title ..= "\n" .. mark_label .. "：" .. tostring(mark_n) .. " 个会话"
-					end
-				end
+				-- The state that needs you most stands in for the count.
+				local mark_label, mark_tone, mark_n = group_attention(s, r, open)
+				if mark_label then props.title ..= "\n" .. mark_label .. "：" .. tostring(mark_n) .. " 个会话" end
 				if r._pin then props.title ..= "\n已置顶" end
 				local badge = git_badge(repo)
 				if not r._pin and badge == "" and mark_label == nil then
@@ -3642,7 +3648,7 @@ local function list_view(s: any): any
 				end
 				-- The name is the grip: Tern lifts it and marks the gap it would land in. The row's own button
 				-- starts a chat here, folded or not; a row without a folder has nowhere to start one.
-				local name: {any} = {ui.el("span", {class = "tp-name-t", text = props.label})}
+				local name: {any} = {ui.el("span", {class = if mark_label == "完成" then "tp-name-t done" else "tp-name-t", text = props.label})}
 				if root then
 					local tip = "在「" .. props.label .. "」中新建会话"
 					if s.sel == key then tip ..= if tern.runtime.os == "macos" then "（⌘N）" else "（Ctrl+N）" end
@@ -4326,8 +4332,14 @@ local panel: BlockDef<any> = {
 			local ok, data = pcall(tern.json.decode, ev.value or "")
 			if ok and type(data) == "table" then
 				s.live_payload = ev.value
-				record_live(s, data); s.live = data
-				if not s.resting then triage.show_live(s) end
+				local ended = record_live(s, data)
+				s.live = data
+				-- The index learns of a finished turn now, not at the next timed refresh: its chat may be new, and its project moves up.
+				if s.resting then s.refresh_due = s.refresh_due or ended
+				else
+					triage.show_live(s)
+					if ended then refresh(s, true) end
+				end
 			end
 			return
 		end

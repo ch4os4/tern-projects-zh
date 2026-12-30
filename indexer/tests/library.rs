@@ -1307,6 +1307,21 @@ fn automatic_order_can_follow_creation() {
 }
 
 #[test]
+fn a_project_without_chats_counts_from_its_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("index.sqlite");
+    let folder = home.join("empty");
+    std::fs::create_dir_all(&folder).unwrap();
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let id = create(&db, &home, "Empty", json!([folder.to_string_lossy()]));
+    let snap = snapshot(&db, &home);
+    let row = project(&snap, &id);
+    assert_eq!(row["count"], 0);
+    assert!(row["updated_ms"].as_i64().unwrap() >= before, "{row}");
+}
+
+#[test]
 fn one_hidden_folder_can_return() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
